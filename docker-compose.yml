@@ -1,6 +1,7 @@
 services:
   paperless-tags:
-    build: .
+    build:
+      context: ../../dev-projects/paperless-tags
     image: paperless-tags:1
     container_name: paperless-tags
     restart: unless-stopped
