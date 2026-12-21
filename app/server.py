@@ -2,17 +2,20 @@
 """Paperless Tags backend: serves the SPA and proxies a strict allowlist of Paperless API calls.
 
 Security model (self-hosting):
-- HTTP Basic auth required on everything except /healthz (APP_USER + APP_PASSWORD[_FILE]).
+- Users sign in with their Paperless-ngx username and password. The server exchanges them
+  for a Paperless API token via POST /api/token/, stores it in an in-memory session and
+  sets an HttpOnly SameSite=Strict session cookie. No separate app credentials exist.
+- Every route except /healthz, /login and its assets requires a valid session.
 - Mutating requests require a same-origin Origin header, JSON Content-Type (DELETE excepted),
   and pass a path/method/body allowlist before being forwarded.
-- The Paperless API token is read server-side (PAPERLESS_TOKEN or PAPERLESS_TOKEN_FILE)
-  and never exposed to the browser.
+- Api calls are made with the signed-in user's Paperless token (server-side, never exposed).
 - Security headers (CSP, nosniff, frame options, referrer policy) are added to every response.
 - Upstream responses are streamed; HEAD does not download the body.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -31,6 +34,10 @@ PORT = int(os.environ.get("PORT", "8092"))
 CACHE_TTL = 15.0
 MAX_JSON_BODY = 1_000_000
 STREAM_CHUNK = 65536
+COOKIE_NAME = "pt_session"
+SESSION_TTL = 30 * 24 * 3600
+LOGIN_WINDOW = 300
+LOGIN_MAX_FAILS = 15
 
 
 def read_secret(value_env: str, file_env: str) -> str:
@@ -44,16 +51,8 @@ def read_secret(value_env: str, file_env: str) -> str:
 
 
 BASE = os.environ.get("PAPERLESS_URL", "http://paperless:8000").rstrip("/")
-TOKEN = read_secret("PAPERLESS_TOKEN", "PAPERLESS_TOKEN_FILE")
-APP_USER = os.environ.get("APP_USER", "admin")
-APP_PASSWORD = read_secret("APP_PASSWORD", "APP_PASSWORD_FILE")
 PAPERLESS_PUBLIC_URL = os.environ.get("PAPERLESS_PUBLIC_URL", "").strip().rstrip("/")
 EXTRA_ORIGINS = {o.strip().lower().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()}
-
-if not TOKEN:
-    raise SystemExit("PAPERLESS_TOKEN or PAPERLESS_TOKEN_FILE is required")
-if not APP_PASSWORD:
-    raise SystemExit("APP_PASSWORD or APP_PASSWORD_FILE is required (refusing to start unauthenticated)")
 
 CSP = (
     "default-src 'self'; "
@@ -68,6 +67,89 @@ CSP = (
     "form-action 'self'; "
     "frame-ancestors 'self'"
 )
+
+SESSION_SECRET = os.urandom(32)
+_sessions: dict[str, dict] = {}
+_sessions_lock = threading.Lock()
+
+
+def _sign(sid: str) -> str:
+    return hmac.new(SESSION_SECRET, sid.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def create_session(user: str, token: str) -> str:
+    sid = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+    now = time.time()
+    with _sessions_lock:
+        # prune expired sessions
+        for k in [k for k, v in _sessions.items() if v["exp"] < now]:
+            _sessions.pop(k, None)
+        _sessions[sid] = {"user": user, "token": token, "exp": now + SESSION_TTL}
+    return sid + "." + _sign(sid)
+
+
+def session_from_cookie(cookie: str):
+    try:
+        sid, sig = cookie.rsplit(".", 1)
+        if not hmac.compare_digest(sig, _sign(sid)):
+            return None
+        with _sessions_lock:
+            sess = _sessions.get(sid)
+            if not sess:
+                return None
+            if sess["exp"] < time.time():
+                _sessions.pop(sid, None)
+                return None
+            return dict(sess, sid=sid)
+    except Exception:
+        return None
+
+
+def drop_session(cookie: str) -> None:
+    try:
+        sid = cookie.rsplit(".", 1)[0]
+    except Exception:
+        return
+    with _sessions_lock:
+        _sessions.pop(sid, None)
+
+
+def paperless_login(username: str, password: str) -> str:
+    """Exchange Paperless username/password for a Paperless API token."""
+    body = json.dumps({"username": username, "password": password}).encode("utf-8")
+    req = urllib.request.Request(
+        BASE + "/api/token/", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.load(r)
+    token = data.get("token") if isinstance(data, dict) else None
+    if not token or not isinstance(token, str):
+        raise ValueError("no token in Paperless response")
+    return token
+
+
+_login_fails: dict[str, list[float]] = {}
+_login_fails_lock = threading.Lock()
+
+
+def login_rate_limited(ip: str) -> bool:
+    now = time.time()
+    with _login_fails_lock:
+        arr = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
+        _login_fails[ip] = arr
+        return len(arr) >= LOGIN_MAX_FAILS
+
+
+def record_login_fail(ip: str) -> None:
+    with _login_fails_lock:
+        _login_fails.setdefault(ip, []).append(time.time())
+
+
+def clear_login_fails(ip: str) -> None:
+    with _login_fails_lock:
+        _login_fails.pop(ip, None)
+
 
 # ---------- Allowlist ----------
 RE_DOC_ASSET = re.compile(r"^/api/documents/(\d+)/(thumb|preview|download)/$")
@@ -149,22 +231,22 @@ def validate_read(method: str, path: str):
 
 # ---------- Bootstrap cache ----------
 _lock = threading.Lock()
-_cache: dict = {"at": 0.0, "data": None}
+_cache: dict = {}
 
 
-def papi_get(path: str, params: dict | None = None):
+def papi_get(path: str, token: str, params: dict | None = None):
     q = ("?" + urllib.parse.urlencode(params)) if params else ""
-    req = urllib.request.Request(BASE + path + q, headers={"Authorization": f"Token {TOKEN}"})
+    req = urllib.request.Request(BASE + path + q, headers={"Authorization": f"Token {token}"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
 
 
-def get_all(path: str, params: dict | None = None):
+def get_all(path: str, token: str, params: dict | None = None):
     out, page = [], 1
     while True:
         p = dict(params or {})
         p.update({"page_size": 1000, "page": page})
-        d = papi_get(path, p)
+        d = papi_get(path, token, p)
         out.extend(d.get("results", []))
         if not d.get("next"):
             break
@@ -172,11 +254,11 @@ def get_all(path: str, params: dict | None = None):
     return out
 
 
-def build_bootstrap():
-    tags = get_all("/api/tags/")
-    correspondents = get_all("/api/correspondents/")
-    types = get_all("/api/document_types/")
-    docs = get_all("/api/documents/", {
+def build_bootstrap(token: str):
+    tags = get_all("/api/tags/", token)
+    correspondents = get_all("/api/correspondents/", token)
+    types = get_all("/api/document_types/", token)
+    docs = get_all("/api/documents/", token, {
         "fields": "id,title,created,added,tags,correspondent,document_type,page_count,original_file_name",
         "ordering": "-created",
         "trashed": "false",
@@ -195,14 +277,15 @@ def build_bootstrap():
     }
 
 
-def bootstrap(refresh: bool = False):
+def bootstrap(token: str, refresh: bool = False):
+    key = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with _lock:
-        if not refresh and _cache["data"] is not None and time.time() - _cache["at"] < CACHE_TTL:
-            return _cache["data"]
-    data = build_bootstrap()
+        entry = _cache.get(key)
+        if not refresh and entry and time.time() - entry["at"] < CACHE_TTL:
+            return entry["data"]
+    data = build_bootstrap(token)
     with _lock:
-        _cache["data"] = data
-        _cache["at"] = time.time()
+        _cache[key] = {"at": time.time(), "data": data}
     return data
 
 
@@ -234,22 +317,39 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", CSP)
         super().end_headers()
 
+    def get_cookie(self, name: str):
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v.strip()
+        return None
+
+    def cookie_header(self, token: str) -> str:
+        secure = (self.headers.get("X-Forwarded-Proto", "").lower() == "https") or os.environ.get("COOKIE_SECURE") == "1"
+        return (
+            f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; "
+            f"Max-Age={SESSION_TTL}" + ("; Secure" if secure else "")
+        )
+
+    def current_session(self):
+        tok = self.get_cookie(COOKIE_NAME)
+        return session_from_cookie(tok) if tok else None
+
     def check_auth(self) -> bool:
-        hdr = self.headers.get("Authorization", "")
-        if hdr.startswith("Basic "):
-            try:
-                raw = base64.b64decode(hdr[6:].strip(), validate=True).decode("utf-8")
-                user, _, pw = raw.partition(":")
-                return hmac.compare_digest(user, APP_USER) and hmac.compare_digest(pw, APP_PASSWORD)
-            except Exception:
-                pass
-        return False
+        return self.current_session() is not None
 
     def require_auth(self) -> bool:
         if self.check_auth():
             return True
-        self.send_json({"error": "authentication required"}, status=401,
-                       extra_headers={"WWW-Authenticate": 'Basic realm="Paperless Tags", charset="UTF-8"'})
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/") or self.command in ("POST", "PATCH", "PUT", "DELETE"):
+            self.send_json({"error": "authentication required"}, status=401)
+            return False
+        self.send_response(302)
+        self.send_header("Location", "/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
         return False
 
     def origin_allowed(self) -> bool:
@@ -327,7 +427,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
 
     def proxy_read(self, path: str):
-        req = urllib.request.Request(BASE + path, headers={"Authorization": f"Token {TOKEN}"}, method=self.command)
+        sess = self.current_session()
+        if not sess:
+            return self.send_json({"error": "authentication required"}, status=401)
+        req = urllib.request.Request(BASE + path, headers={"Authorization": f"Token {sess['token']}"}, method=self.command)
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 self.stream_upstream(r)
@@ -338,9 +441,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, status=502)
 
     def proxy_write(self, path: str, body: bytes):
+        sess = self.current_session()
+        if not sess:
+            return self.send_json({"error": "authentication required"}, status=401)
         req = urllib.request.Request(
             BASE + path, data=body, method=self.command,
-            headers={"Authorization": f"Token {TOKEN}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Token {sess['token']}", "Content-Type": "application/json"},
         )
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
@@ -371,18 +477,75 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": f"bad request: {e}"}, status=400)
         return self.proxy_write(path, body or b"")
 
+    def handle_login(self):
+        if not self.origin_allowed():
+            return self.send_json({"error": "cross-origin request rejected"}, status=403)
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self.send_json({"error": "Content-Type must be application/json"}, status=415)
+        ip = self.client_address[0]
+        if login_rate_limited(ip):
+            return self.send_json({"error": "Too many attempts. Try again in a few minutes."}, status=429)
+        try:
+            raw = self.read_body()
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            return self.send_json({"error": "bad request"}, status=400)
+        if not isinstance(payload, dict):
+            return self.send_json({"error": "bad request"}, status=400)
+        user = str(payload.get("username") or "").strip()
+        pw = str(payload.get("password") or "")
+        if not user or not pw:
+            return self.send_json({"error": "Enter your Paperless username and password"}, status=400)
+        try:
+            token = paperless_login(user, pw)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403):
+                record_login_fail(ip)
+                time.sleep(0.25)
+                return self.send_json({"error": "Invalid Paperless username or password"}, status=401)
+            return self.send_json({"error": f"Paperless login failed ({e.code})"}, status=502)
+        except Exception:
+            return self.send_json({"error": "Could not reach Paperless"}, status=502)
+        clear_login_fails(ip)
+        cookie = create_session(user, token)
+        return self.send_json({"ok": True, "user": user}, extra_headers={"Set-Cookie": self.cookie_header(cookie)})
+
+    def handle_logout(self):
+        if not self.origin_allowed():
+            return self.send_json({"error": "cross-origin request rejected"}, status=403)
+        tok = self.get_cookie(COOKIE_NAME)
+        if tok:
+            drop_session(tok)
+        secure = (self.headers.get("X-Forwarded-Proto", "").lower() == "https") or os.environ.get("COOKIE_SECURE") == "1"
+        cookie = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + ("; Secure" if secure else "")
+        return self.send_json({"ok": True}, extra_headers={"Set-Cookie": cookie})
+
     # ---------- routes ----------
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path == "/healthz":
             return self.send_json({"ok": True})
+        if path in ("/login", "/login.html"):
+            if self.check_auth():
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self.serve_static("/login.html")
+        if path in ("/login.css", "/login.js"):
+            return self.serve_static(path)
         if not self.require_auth():
             return
         if path == "/api/bootstrap":
+            sess = self.current_session()
+            if not sess:
+                return self.send_json({"error": "authentication required"}, status=401)
             refresh = "refresh=1" in (parsed.query or "")
             try:
-                return self.send_json(bootstrap(refresh=refresh))
+                return self.send_json(bootstrap(sess["token"], refresh=refresh))
             except Exception as e:  # noqa: BLE001
                 return self.send_json({"error": str(e)}, status=502)
         if path.startswith("/api/"):
@@ -397,6 +560,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
             return self.send_json({"ok": True})
+        if path in ("/login", "/login.html"):
+            return self.serve_static("/login.html")
+        if path in ("/login.css", "/login.js"):
+            return self.serve_static(path)
         if not self.require_auth():
             return
         if path.startswith("/api/"):
@@ -408,6 +575,11 @@ class Handler(BaseHTTPRequestHandler):
         self.serve_static(path)
 
     def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/auth/login":
+            return self.handle_login()
+        if path == "/auth/logout":
+            return self.handle_logout()
         if not self.require_auth():
             return
         return self.handle_mutation("POST")
@@ -447,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
-    print(f"paperless-tags listening on :{PORT} -> {BASE} (auth user={APP_USER})", flush=True)
+    print(f"paperless-tags listening on :{PORT} -> {BASE} (login with Paperless credentials)", flush=True)
     srv.serve_forever()
 
 

@@ -4,14 +4,9 @@ services:
     image: paperless-tags:1
     container_name: paperless-tags
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
       PAPERLESS_URL: http://paperless:8000
-      PAPERLESS_TOKEN_FILE: /run/secrets/paperless-token
       PORT: "8092"
-    volumes:
-      - "${PAPERLESS_TOKEN_PATH:-/home/axel/.config/paperless/api-token}:/run/secrets/paperless-token:ro"
     ports:
       - "${BIND_LAN:-192.168.1.170}:${HOST_PORT:-8092}:8092"
       - "${BIND_MESH:-100.67.101.6}:${HOST_PORT:-8092}:8092"

@@ -41,6 +41,10 @@
   // ---------- API helpers ----------
   async function api(path, opts = {}) {
     const res = await fetch(path, opts);
+    if (res.status === 401) {
+      location.href = "/login";
+      throw new Error("authentication required");
+    }
     if (!res.ok) {
       let msg = `${res.status}`;
       try { const t = await res.text(); msg = t.slice(0, 200) || msg; } catch (_) {}
@@ -918,6 +922,10 @@
     $("#searchInput").addEventListener("input", (e) => { state.search = e.target.value; renderActiveFilters(); renderGrid(); });
     $("#sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; renderGrid(); });
     $("#refreshBtn").addEventListener("click", () => loadData(true));
+    $("#logoutBtn").addEventListener("click", async () => {
+      try { await fetch("/auth/logout", { method: "POST" }); } catch (_) {}
+      location.href = "/login";
+    });
     $("#themeBtn").addEventListener("click", () => {
       const cur = document.documentElement.getAttribute("data-theme");
       const next = cur === "dark" ? "light" : "dark";

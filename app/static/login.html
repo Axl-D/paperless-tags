@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Sign in — Paperless Tags</title>
+  <link rel="stylesheet" href="/login.css">
+</head>
+<body>
+  <main class="login-wrap">
+    <form id="loginForm" class="login-card" autocomplete="on">
+      <div class="login-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 13.4 12.4 21.6a2 2 0 0 1-2.8 0L2 14V4a2 2 0 0 1 2-2h10l6.6 8.6a2 2 0 0 1 0 2.8Z"/><circle cx="7.5" cy="7.5" r="1.5" fill="currentColor"/></svg>
+      </div>
+      <h1>Paperless <b>Tags</b></h1>
+      <p class="login-sub">Sign in with your Paperless-ngx username and password.</p>
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p id="loginError" class="login-error" role="alert" hidden></p>
+      <button id="loginBtn" type="submit" class="login-btn">Sign in</button>
+    </form>
+  </main>
+  <script src="/login.js"></script>
+</body>
+</html>
