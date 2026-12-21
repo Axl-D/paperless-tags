@@ -430,10 +430,8 @@
     const titles = ids.slice(0, 8).map((id) => state.docMap.get(id).title || "Untitled");
     $("#confirmList").innerHTML = titles.map((t) => `<li>${esc(t)}</li>`).join("") +
       (ids.length > 8 ? `<li class="more">… and ${ids.length - 8} more</li>` : "");
-    $("#confirmInput").value = "";
-    $("#confirmOkBtn").disabled = true;
     $("#confirmModal").classList.remove("hidden");
-    setTimeout(() => $("#confirmInput").focus(), 30);
+    setTimeout(() => $("#confirmOkBtn").focus(), 30);
   }
 
   function closeTrashModal() {
@@ -1091,16 +1089,6 @@
     $("#trashDocBtn").addEventListener("click", () => { if (state.activeDocId != null) openTrashModal([state.activeDocId]); });
     $("#confirmCancelBtn").addEventListener("click", closeTrashModal);
     $("#confirmModal").addEventListener("mousedown", (e) => { if (e.target === $("#confirmModal")) closeTrashModal(); });
-    $("#confirmInput").addEventListener("input", (e) => {
-      $("#confirmOkBtn").disabled = e.target.value.trim().toUpperCase() !== "DELETE";
-    });
-    $("#confirmInput").addEventListener("keydown", (e) => {
-      if (e.key === "Escape") { e.stopPropagation(); closeTrashModal(); return; }
-      if (e.key === "Enter") {
-        e.preventDefault();
-        if (!$("#confirmOkBtn").disabled) confirmTrash();
-      }
-    });
     $("#confirmOkBtn").addEventListener("click", confirmTrash);
     const resolveBulkTag = async (create) => {
       const name = $("#bulkTagInput").value.trim();
