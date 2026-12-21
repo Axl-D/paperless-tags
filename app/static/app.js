@@ -33,6 +33,9 @@
     suggestIdx: 0,
     loading: false,
     paperlessUrl: null,
+    etag: null,
+    lastSync: 0,
+    trashOpen: false,
     cardPopDocId: null,
     cardPopQuery: "",
     cardPopIdx: 0,
@@ -60,13 +63,41 @@
     body: JSON.stringify(body),
   });
 
-  let toastTimer = 0;
-  function toast(msg, kind = "") {
+  function toast(msg, kind = "", action = null) {
     const el = document.createElement("div");
     el.className = "toast " + kind;
-    el.textContent = msg;
+    const span = document.createElement("span");
+    span.textContent = msg;
+    el.appendChild(span);
+    const ttl = action ? 7000 : (kind === "error" ? 4200 : 2200);
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      el.style.opacity = "0"; el.style.transition = "opacity .2s";
+      setTimeout(() => el.remove(), 220);
+    };
+    if (action && typeof action.fn === "function") {
+      const btn = document.createElement("button");
+      btn.className = "toast-action";
+      btn.textContent = action.label || "Undo";
+      btn.type = "button";
+      btn.addEventListener("click", () => { dismiss(); try { action.fn(); } catch (_) {} });
+      el.appendChild(btn);
+    }
     $("#toasts").appendChild(el);
-    setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .2s"; setTimeout(() => el.remove(), 220); }, kind === "error" ? 4200 : 2200);
+    setTimeout(dismiss, ttl);
+  }
+
+  function showOffline(msg) {
+    const banner = $("#offlineBanner");
+    if (!banner) return;
+    $("#offlineText").textContent = "Cannot reach Paperless" + (msg ? `: ${msg}` : ".");
+    banner.classList.remove("hidden");
+  }
+  function hideOffline() {
+    const banner = $("#offlineBanner");
+    if (banner) banner.classList.add("hidden");
   }
 
   function corrName(d) { return state.correspondents.get(d.correspondent) || ""; }
@@ -81,12 +112,31 @@
   }
 
   // ---------- Data loading ----------
-  async function loadData(refresh = false, quiet = false) {
+  async function loadData(refresh = false, quiet = false, background = false) {
     if (state.loading) return;
     state.loading = true;
     try {
-      const data = await api("/api/bootstrap" + (refresh ? "?refresh=1" : ""));
+      const headers = {};
+      if (!refresh && state.etag) headers["If-None-Match"] = state.etag;
+      const res = await fetch("/api/bootstrap" + (refresh ? "?refresh=1" : ""), { headers, cache: "no-store" });
+      if (res.status === 401) {
+        location.href = "/login";
+        return;
+      }
+      if (res.status === 304) {
+        hideOffline();
+        state.lastSync = Date.now();
+        if (refresh && !quiet) toast("Up to date");
+        return;
+      }
+      if (!res.ok) {
+        let msg = `${res.status}`;
+        try { const t = await res.text(); msg = t.slice(0, 150) || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const data = await res.json();
       if (data.error) throw new Error(data.error);
+      state.etag = res.headers.get("ETag") || null;
       state.docs = data.documents || [];
       state.docMap = new Map(state.docs.map((d) => [d.id, d]));
       state.tags = (data.tags || []).map((t) => ({ ...t }));
@@ -98,13 +148,37 @@
       for (const id of [...state.includeTags]) if (!state.tagsMap.has(id)) state.includeTags.delete(id);
       for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
       for (const id of [...state.selected]) if (!state.docMap.has(id)) state.selected.delete(id);
+      hideOffline();
+      state.lastSync = Date.now();
       renderAll();
       if (refresh && !quiet) toast(`Refreshed — ${state.docs.length} documents`);
     } catch (e) {
-      toast("Could not load Paperless: " + e.message, "error");
+      if (String(e.message).includes("authentication")) return;
+      showOffline(e.message);
+      if (!background) toast("Could not load Paperless: " + e.message, "error");
     } finally {
       state.loading = false;
     }
+  }
+
+  function canAutoRefresh() {
+    if (document.visibilityState !== "visible") return false;
+    if (state.drawerOpen || state.triageOn || state.cardPopDocId != null || tagMenuId != null) return false;
+    for (const id of ["#confirmModal", "#trashPanel", "#tagDeleteModal", "#tagRenameModal"]) {
+      const el = $(id);
+      if (el && !el.classList.contains("hidden")) return false;
+    }
+    const ae = document.activeElement;
+    const tag = ae && ae.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return false;
+    return true;
+  }
+
+  function maybeAutoRefresh(minAgeMs = 12000) {
+    if (state.loading) return;
+    if (Date.now() - state.lastSync < minAgeMs) return;
+    if (!canAutoRefresh()) return;
+    loadData(false, true, true);
   }
 
   // ---------- Filtering ----------
@@ -167,24 +241,46 @@
       const cur = d.tags || [];
       const has = cur.includes(tagId);
       if (add === has) continue;
-      const next = add ? [...cur, tagId] : cur.filter((t) => t !== tagId);
-      d.tags = next;
-      changes.push({ id, tags: next });
+      d.tags = add ? [...cur, tagId] : cur.filter((t) => t !== tagId);
+      changes.push(id);
     }
     if (!changes.length) return Promise.resolve(0);
     renderAll();
     const t = tagObj(tagId);
     const label = t ? `“${t.name}”` : "tag";
-    return Promise.all(changes.map((c) =>
-      api(`/api/documents/${c.id}/`, jsonReq("PATCH", { tags: c.tags }))
-    )).then(() => {
+    const method = add ? "add_tag" : "remove_tag";
+    return api("/api/documents/bulk_edit/", jsonReq("POST", {
+      documents: changes, method, parameters: { tag: tagId },
+    })).then(async (res) => {
+      const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
+      if (!st.ok) throw new Error(st.error || "Paperless task failed");
       toast(`${add ? "Added" : "Removed"} ${label} ${add ? "to" : "from"} ${changes.length} document${changes.length > 1 ? "s" : ""}`);
+      state.etag = null;
       return changes.length;
     }).catch(async (e) => {
-      toast("Save failed: " + e.message, "error");
-      await loadData(true);
+      toast("Tag update failed: " + e.message + " — refreshing from Paperless", "error");
+      state.etag = null;
+      await loadData(true, true);
       return 0;
     });
+  }
+
+  async function waitForTask(taskId, timeoutMs = 30000, intervalMs = 350) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`/api/task-status?task_id=${encodeURIComponent(taskId)}`, { cache: "no-store" });
+        if (res.status === 401) { location.href = "/login"; return { ok: false, error: "authentication required" }; }
+        if (res.ok) {
+          const d = await res.json();
+          const st = String(d.status || "").toLowerCase();
+          if (st === "success") return { ok: true, data: d };
+          if (st === "failure") return { ok: false, error: d.result || "Paperless task failed" };
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    return { ok: false, error: "task timed out" };
   }
 
   function addTag(docIds, tagId) { return mutateDocsTag(docIds, tagId, true); }
@@ -575,14 +671,73 @@
       if (!state.triageIds.length) closeTriage();
       else { state.triageIdx = Math.min(state.triageIdx, state.triageIds.length - 1); renderTriage(true); }
     }
+    state.etag = null;
     renderAll();
     try {
-      await api("/api/documents/bulk_edit/", jsonReq("POST", { documents: ids, method: "delete", parameters: {} }));
-      toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`);
-      setTimeout(() => loadData(true, true), 1600);
+      const res = await api("/api/documents/bulk_edit/", jsonReq("POST", { documents: ids, method: "delete", parameters: {} }));
+      const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
+      if (!st.ok) throw new Error(st.error || "Paperless task failed");
+      toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`, "", {
+        label: "Undo", fn: () => restoreTrash(ids),
+      });
+      state.etag = null;
+      loadData(true, true, true);
     } catch (e) {
-      toast("Trash failed: " + e.message, "error");
-      setTimeout(() => loadData(true, true), 200);
+      toast("Trash failed: " + e.message + " — refreshing from Paperless", "error");
+      state.etag = null;
+      await loadData(true, true);
+    }
+  }
+
+  async function restoreTrash(ids) {
+    ids = ids.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return;
+    try {
+      await api("/api/trash/", jsonReq("POST", { action: "restore", documents: ids }));
+      toast(`Restored ${ids.length} document${ids.length > 1 ? "s" : ""} from trash`);
+      state.etag = null;
+      await loadData(true, true);
+      if (state.trashOpen) loadTrashPanel();
+    } catch (e) {
+      toast("Restore failed: " + e.message, "error");
+      if (state.trashOpen) loadTrashPanel();
+    }
+  }
+
+  // ---------- Trash panel (view / restore) ----------
+  function openTrashPanel() {
+    state.trashOpen = true;
+    $("#trashPanel").classList.remove("hidden");
+    loadTrashPanel();
+  }
+  function closeTrashPanel() {
+    state.trashOpen = false;
+    $("#trashPanel").classList.add("hidden");
+  }
+  async function loadTrashPanel() {
+    const list = $("#trashList");
+    list.innerHTML = `<div class="trash-loading">Loading trash…</div>`;
+    try {
+      const data = await api("/api/trash-list");
+      const items = (data && data.results) || [];
+      $("#trashCount").textContent = items.length ? `${items.length}` : "";
+      if (!items.length) {
+        list.innerHTML = `<div class="trash-empty">Trash is empty.</div>`;
+        return;
+      }
+      list.innerHTML = items.map((d) => {
+        const created = String(d.created || "").slice(0, 10);
+        const deleted = String(d.deleted_at || "").slice(0, 10);
+        return `<div class="trash-row" data-trash-id="${d.id}">
+          <div class="trash-info">
+            <div class="trash-title">${esc(d.title || "Untitled")}</div>
+            <div class="trash-meta">${created ? `created ${esc(created)}` : ""}${deleted ? ` · deleted ${esc(deleted)}` : ""}</div>
+          </div>
+          <button class="ghost-btn small" data-restore-id="${d.id}">Restore</button>
+        </div>`;
+      }).join("");
+    } catch (e) {
+      list.innerHTML = `<div class="trash-empty">Could not load trash: ${esc(e.message)}</div>`;
     }
   }
 
@@ -921,7 +1076,20 @@
     // topbar
     $("#searchInput").addEventListener("input", (e) => { state.search = e.target.value; renderActiveFilters(); renderGrid(); });
     $("#sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; renderGrid(); });
-    $("#refreshBtn").addEventListener("click", () => loadData(true));
+    $("#refreshBtn").addEventListener("click", () => { state.etag = null; loadData(true); });
+    $("#retryBtn").addEventListener("click", () => { state.etag = null; loadData(true, true); });
+    $("#trashPanelBtn").addEventListener("click", openTrashPanel);
+    $("#trashCloseBtn").addEventListener("click", closeTrashPanel);
+    $("#trashRefreshBtn").addEventListener("click", loadTrashPanel);
+    $("#trashPanel").addEventListener("mousedown", (e) => { if (e.target === $("#trashPanel")) closeTrashPanel(); });
+    $("#trashList").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-restore-id]");
+      if (!btn) return;
+      const id = Number(btn.dataset.restoreId);
+      btn.disabled = true;
+      btn.textContent = "Restoring…";
+      await restoreTrash([id]);
+    });
     $("#logoutBtn").addEventListener("click", async () => {
       try { await fetch("/auth/logout", { method: "POST" }); } catch (_) {}
       location.href = "/login";
@@ -1371,6 +1539,7 @@
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
       if (e.key === "Escape") {
+        if (!$("#trashPanel").classList.contains("hidden")) { closeTrashPanel(); return; }
         if (!$("#tagRenameModal").classList.contains("hidden")) { closeTagRename(); return; }
         if (!$("#tagDeleteModal").classList.contains("hidden")) { closeTagDelete(); return; }
         if (!$("#confirmModal").classList.contains("hidden")) { closeTrashModal(); return; }
@@ -1433,6 +1602,11 @@
     } catch (_) {}
     bind();
     loadData();
+    setInterval(() => maybeAutoRefresh(15000), 20000);
+    window.addEventListener("focus", () => maybeAutoRefresh(12000));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") maybeAutoRefresh(12000);
+    });
   }
   document.addEventListener("DOMContentLoaded", init);
 })();
