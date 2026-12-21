@@ -210,8 +210,8 @@
     wrap.classList.remove("hidden");
     $("#selectedTagsCount").textContent = `${chips.length}`;
     $("#selectedTagChips").innerHTML = chips.map(({ kind, t }) => kind === "inc"
-      ? `<span class="filter-chip tag-chip" style="--h:${hue(t.name)}">${esc(t.name)}<button data-sel-rm-inc="${t.id}" title="Remove filter">✕</button></span>`
-      : `<span class="filter-chip excluded">not ${esc(t.name)}<button data-sel-rm-exc="${t.id}" title="Remove filter">✕</button></span>`
+      ? `<span class="filter-chip tag-chip" role="button" tabindex="0" data-sel-rm-inc="${t.id}" style="--h:${hue(t.name)}" title="Remove filter">${esc(t.name)}</span>`
+      : `<span class="filter-chip excluded" role="button" tabindex="0" data-sel-rm-exc="${t.id}" title="Remove filter">not ${esc(t.name)}</span>`
     ).join("");
   }
 
@@ -311,10 +311,10 @@
           <h3 class="card-title" data-title-for="${d.id}">${esc(d.title || "Untitled")}</h3>
           <div class="card-meta"><span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}</div>
           <div class="card-tags">
+            <button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
             ${shownTags.map((id) => cardTagChip(id, d.id)).join("")}
             ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
             ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}
-            <button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
           </div>
         </div>
       </article>`;
@@ -827,6 +827,13 @@
       if (inc) { state.includeTags.delete(Number(inc.dataset.selRmInc)); renderAll(); return; }
       const exc = e.target.closest("[data-sel-rm-exc]");
       if (exc) { state.excludeTags.delete(Number(exc.dataset.selRmExc)); renderAll(); }
+    });
+    $("#selectedTagChips").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const chip = e.target.closest(".filter-chip");
+      if (!chip) return;
+      e.preventDefault();
+      chip.click();
     });
 
     // active filter chips
