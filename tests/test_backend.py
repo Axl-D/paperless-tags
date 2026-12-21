@@ -51,19 +51,39 @@ def mock_handler(state):
                 return self._send({"detail": "Invalid token."}, status=401)
             return self._send({"detail": "no"}, status=404)
 
+        def do_PATCH(self):
+            if state["auth_fail"] and self.path.startswith("/api/"):
+                return self._send({"detail": "Invalid token."}, status=401)
+            ln = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(ln) or b"{}")
+            if self.path.startswith("/api/documents/"):
+                doc_id = int(self.path.rstrip("/").split("/")[-1])
+                out = {"id": doc_id, "title": "Doc", "created": "2026-01-02", "correspondent": None, "document_type": None}
+                out.update(payload)
+                return self._send(out)
+            if self.path.startswith("/api/tags/"):
+                tag_id = int(self.path.rstrip("/").split("/")[-1])
+                out = {"id": tag_id, "name": "invoice", "color": None}
+                out.update(payload)
+                return self._send(out)
+            return self._send({"detail": "no"}, status=404)
+
         def do_GET(self):
             path = self.path.split("?")[0]
             if state["auth_fail"] and path.startswith("/api/"):
                 return self._send({"detail": "Invalid token."}, status=401)
             if path == "/api/tags/":
                 return self._send({"count": 1, "next": None, "previous": None,
-                                   "results": [{"id": 5, "name": "invoice", "color": None, "document_count": 1}]})
+                                   "results": [{"id": 5, "name": "invoice", "color": "#a6cee3", "document_count": 1}]})
             if path in ("/api/correspondents/", "/api/document_types/"):
                 return self._send({"count": 0, "next": None, "previous": None, "results": []})
             if path == "/api/documents/":
-                return self._send({"count": 1, "next": None, "previous": None, "results": [
-                    {"id": 1, "title": "Doc 1", "created": "2026-01-02", "added": "2026-01-02", "tags": [5],
-                     "correspondent": None, "document_type": None, "page_count": 1, "original_file_name": "d.pdf"}]})
+                doc = {"id": 1, "title": "Doc 1", "created": "2026-01-02", "added": "2026-01-02", "tags": [5],
+                       "correspondent": None, "document_type": None, "page_count": 1, "original_file_name": "d.pdf"}
+                state["last_documents_query"] = self.path
+                if "query=facture" in self.path:
+                    return self._send({"count": 2, "next": "http://next/page2", "previous": None, "results": [doc]})
+                return self._send({"count": 1, "next": None, "previous": None, "results": [doc]})
             if path == "/api/trash/":
                 if state["abort_stream"]:
                     self.send_response(200)
@@ -360,6 +380,72 @@ class AppTests(unittest.TestCase):
         r, data = self.get("/api/trash-list")
         self.assertEqual(r.status, 502, data[:200])
         self.assertNotIn(b"Trashed", data)
+
+    def req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"Cookie": self.cookie, "Origin": self.origin}
+        if body is not None:
+            h["Content-Type"] = "application/json"
+        h.update(headers or {})
+        conn.request(method, path, json.dumps(body) if body is not None else None, h)
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r, data
+
+    def test_doc_search_route(self):
+        r, data = self.req("GET", "/api/doc-search?q=facture&page=1&page_size=10&ordering=-created"
+                                  "&inc=5&exc=7&match=all&year=2026")
+        self.assertEqual(r.status, 200, data[:200])
+        d = json.loads(data)
+        self.assertEqual(d["count"], 2)
+        self.assertTrue(d["has_more"])
+        self.assertEqual(d["results"][0]["id"], 1)
+        self.assertNotIn("content", d["results"][0])
+        q = self.state["last_documents_query"]
+        for part in ("query=facture", "tags__id__all=5", "tags__id__none=7", "created__year=2026",
+                     "ordering=-created", "page=1", "page_size=10", "fields="):
+            self.assertIn(part, q)
+        for bad in ("/api/doc-search?ordering=evil", "/api/doc-search?page_size=101",
+                    "/api/doc-search?year=26", "/api/doc-search?q=" + "x" * 201):
+            r, _ = self.req("GET", bad)
+            self.assertEqual(r.status, 400, bad)
+
+    def test_doc_patch_metadata_validation(self):
+        r, data = self.req("PATCH", "/api/documents/1/",
+                           {"created": "2026-01-02", "correspondent": 3, "document_type": None})
+        self.assertEqual(r.status, 200, data[:200])
+        self.assertEqual(json.loads(data)["correspondent"], 3)
+        for bad, expect in (({"created": "2026-02-30"}, 400), ({"created": "2026-1-2"}, 400),
+                            ({"correspondent": "3"}, 400), ({"tags": [1]}, 403), ({}, 403)):
+            r, _ = self.req("PATCH", "/api/documents/1/", bad)
+            self.assertEqual(r.status, expect, (bad, r.status))
+
+    def test_tag_color_patch(self):
+        r, data = self.req("PATCH", "/api/tags/5/", {"color": "#AABBCC"})
+        self.assertEqual(r.status, 200, data[:200])
+        self.assertEqual(json.loads(data)["color"], "#aabbcc")
+        r, _ = self.req("PATCH", "/api/tags/5/", {"color": "#abc"})
+        self.assertEqual(r.status, 400)
+        r, _ = self.req("PATCH", "/api/tags/5/", {"name": "x", "color": "#aabbcc"})
+        self.assertEqual(r.status, 403)
+        r, _ = self.req("PATCH", "/api/tags/5/", {"name": "renamed"})
+        self.assertEqual(r.status, 200)
+
+    def test_pwa_assets_public(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        for path, ctype in (("/manifest.webmanifest", "application/manifest+json"), ("/sw.js", "application/javascript")):
+            conn.request("GET", path)
+            r = conn.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, 200, path)
+            self.assertIn(ctype, r.getheader("Content-Type") or "")
+            self.assertTrue(body)
+        conn.request("GET", "/healthz")
+        r = conn.getresponse()
+        hz = json.loads(r.read())
+        self.assertEqual(hz.get("version"), "0.1.0")
+        conn.close()
 
     def test_bounded_pool_503(self):
         port = free_port()

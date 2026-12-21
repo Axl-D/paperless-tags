@@ -5,6 +5,31 @@
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const hue = (name) => { let h = 0; for (const ch of String(name || "")) h = (h * 31 + ch.codePointAt(0)) % 360; return h; };
+  function hexToHue(hex) {
+    const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ""));
+    if (!m) return null;
+    const n = parseInt(m[1], 16);
+    const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    if (!d) return 0;
+    let h;
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    return Math.round(h * 60) % 360;
+  }
+  function tagHue(t, name = "") {
+    if (t && t.color) {
+      const h = hexToHue(t.color);
+      if (h != null) return h;
+    }
+    return hue(t ? t.name : name);
+  }
+  function tagHueById(id, fallbackName = "") {
+    return tagHue(tagObj(id), fallbackName);
+  }
+  const SEARCH_PAGE_SIZE = 48;
+  const SEARCH_CACHE_MAX = 48;
 
   const state = {
     docs: [],
@@ -39,6 +64,15 @@
     cardPopDocId: null,
     cardPopQuery: "",
     cardPopIdx: 0,
+    searchMode: false,
+    searchIds: [],
+    searchTotal: 0,
+    searchPage: 0,
+    searchHasMore: false,
+    searchLoading: false,
+    searchReqId: 0,
+    searchKey: "",
+    searchCache: new Map(),
   };
 
   // Loads are coalesced (queued) instead of dropped; tag/trash mutations are serialized
@@ -122,7 +156,7 @@
   function cardTagChip(id, docId) {
     const t = tagObj(id);
     const name = t ? t.name : `#${id}`;
-    return `<span class="tag-chip" data-tag-id="${id}" style="--h:${hue(name)}" title="Filter by “${esc(name)}”">${esc(name)}<span class="chip-x" data-remove-doc-tag="${docId}" data-rm-tag-id="${id}" title="Remove “${esc(name)}” from this document">✕</span></span>`;
+    return `<span class="tag-chip" data-tag-id="${id}" style="--h:${tagHueById(id, name)}" title="Filter by “${esc(name)}”">${esc(name)}<span class="chip-x" data-remove-doc-tag="${docId}" data-rm-tag-id="${id}" title="Remove “${esc(name)}” from this document">✕</span></span>`;
   }
 
   // ---------- Data loading ----------
@@ -206,6 +240,184 @@
     return done;
   }
 
+  // ---------- Hybrid search (Paperless full-text + paged infinite scroll) ----------
+  function orderingParam() {
+    const map = { "created-desc": "-created", "created-asc": "created", "added-desc": "-added", "title-asc": "title", "title-desc": "-title" };
+    return map[state.sort] || "-created";
+  }
+  function searchQueryState() {
+    const q = state.search.trim();
+    if (!q) return null;
+    const years = [...state.years].sort();
+    return {
+      q,
+      inc: [...state.includeTags].sort((a, b) => a - b).join(","),
+      exc: [...state.excludeTags].sort((a, b) => a - b).join(","),
+      match: state.matchAll ? "all" : "any",
+      year: years.length === 1 ? years[0] : "",
+      ordering: orderingParam(),
+    };
+  }
+  function searchSignature() {
+    const s = searchQueryState();
+    return s ? JSON.stringify([s.q, s.inc, s.exc, s.match, s.year, s.ordering]) : "";
+  }
+  function searchPageUrl(s, page) {
+    const p = new URLSearchParams();
+    p.set("q", s.q);
+    p.set("page", String(page));
+    p.set("page_size", String(SEARCH_PAGE_SIZE));
+    p.set("ordering", s.ordering);
+    if (s.inc) p.set("inc", s.inc);
+    if (s.exc) p.set("exc", s.exc);
+    p.set("match", s.match);
+    if (s.year) p.set("year", s.year);
+    return "/api/doc-search?" + p.toString();
+  }
+  function searchCacheGet(key) {
+    if (!state.searchCache.has(key)) return null;
+    const v = state.searchCache.get(key);
+    state.searchCache.delete(key);
+    state.searchCache.set(key, v);
+    return v;
+  }
+  function searchCacheSet(key, val) {
+    if (state.searchCache.has(key)) state.searchCache.delete(key);
+    state.searchCache.set(key, val);
+    while (state.searchCache.size > SEARCH_CACHE_MAX) {
+      state.searchCache.delete(state.searchCache.keys().next().value);
+    }
+  }
+  function mergeSearchDocs(docs) {
+    for (const d of docs) {
+      if (!d || d.id == null) continue;
+      const prev = state.docMap.get(d.id);
+      if (prev) Object.assign(prev, d);
+      else state.docMap.set(d.id, d);
+    }
+  }
+  async function fetchSearchPage(sig, s, page, reqId, preloadOnly = false) {
+    const key = sig + "|" + page;
+    const cached = searchCacheGet(key);
+    if (cached) return cached;
+    const res = await fetch(searchPageUrl(s, page), { cache: "no-store" });
+    if (res.status === 401) { location.href = "/login"; throw new Error("authentication required"); }
+    if (!res.ok) {
+      let msg = `${res.status}`;
+      try { const t = await res.text(); msg = t.slice(0, 150) || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    const docs = Array.isArray(data.results) ? data.results : [];
+    mergeSearchDocs(docs);
+    const val = { ids: docs.map((d) => d.id), count: Number(data.count || 0), hasMore: !!data.has_more };
+    searchCacheSet(key, val);
+    // Preload exactly one page ahead so the next scroll is instant.
+    if (val.hasMore && !preloadOnly) {
+      const nextPage = page + 1;
+      const nextKey = sig + "|" + nextPage;
+      if (!state.searchCache.has(nextKey)) {
+        setTimeout(() => {
+          if (state.searchKey === sig) fetchSearchPage(sig, s, nextPage, reqId, true).catch(() => {});
+        }, 150);
+      }
+    }
+    return val;
+  }
+  function updateSentinel() {
+    const el = $("#gridSentinel");
+    if (!el) return;
+    const show = state.searchMode && (state.searchLoading || state.searchHasMore);
+    el.classList.toggle("hidden", !show);
+    el.classList.toggle("loading", state.searchLoading);
+    const txt = $("#gridSentinelText");
+    if (txt) txt.textContent = state.searchLoading ? "Loading more…" : (state.searchHasMore ? "Scroll for more" : "");
+  }
+  async function startSearch(keepIfSame = false) {
+    const s = searchQueryState();
+    if (!s) {
+      state.searchMode = false;
+      state.searchIds = [];
+      state.searchKey = "";
+      state.searchLoading = false;
+      state.searchHasMore = false;
+      state.searchReqId += 1;
+      renderAll();
+      return;
+    }
+    const sig = searchSignature();
+    if (keepIfSame && state.searchMode && sig === state.searchKey) { renderAll(); return; }
+    state.searchMode = true;
+    state.searchKey = sig;
+    state.searchIds = [];
+    state.searchTotal = 0;
+    state.searchPage = 0;
+    state.searchHasMore = false;
+    const reqId = ++state.searchReqId;
+    state.searchLoading = true;
+    renderAll();
+    try {
+      const val = await fetchSearchPage(sig, s, 1, reqId);
+      if (reqId !== state.searchReqId || state.searchKey !== sig) return;
+      state.searchIds = val.ids.slice();
+      state.searchTotal = val.count;
+      state.searchPage = 1;
+      state.searchHasMore = val.hasMore && val.ids.length > 0;
+    } catch (e) {
+      if (reqId !== state.searchReqId || String(e.message).includes("authentication")) return;
+      toast("Search failed: " + e.message, "error");
+    } finally {
+      if (reqId === state.searchReqId) state.searchLoading = false;
+    }
+    renderAll();
+    setTimeout(maybeAutoFillSearch, 40);
+  }
+  async function loadNextSearchPage() {
+    if (!state.searchMode || state.searchLoading || !state.searchHasMore) return;
+    const s = searchQueryState();
+    if (!s) return;
+    const sig = state.searchKey;
+    const reqId = state.searchReqId;
+    const nextPage = state.searchPage + 1;
+    state.searchLoading = true;
+    updateSentinel();
+    try {
+      const val = await fetchSearchPage(sig, s, nextPage, reqId);
+      if (reqId !== state.searchReqId || sig !== state.searchKey) return;
+      const seen = new Set(state.searchIds);
+      for (const id of val.ids) if (!seen.has(id)) { state.searchIds.push(id); seen.add(id); }
+      state.searchTotal = val.count;
+      state.searchPage = nextPage;
+      state.searchHasMore = val.hasMore && val.ids.length > 0;
+    } catch (e) {
+      if (reqId === state.searchReqId && !String(e.message).includes("authentication")) toast("Could not load more: " + e.message, "error");
+    } finally {
+      if (reqId === state.searchReqId) state.searchLoading = false;
+    }
+    renderAll();
+    setTimeout(maybeAutoFillSearch, 40);
+  }
+  function maybeAutoFillSearch() {
+    if (!state.searchMode || state.searchLoading || !state.searchHasMore) return;
+    const sentinel = $("#gridSentinel");
+    if (!sentinel) return;
+    const r = sentinel.getBoundingClientRect();
+    if (r.top < window.innerHeight + 500) loadNextSearchPage();
+  }
+  function applyFiltersChanged() {
+    if (state.search.trim()) startSearch(true);
+    else if (state.searchMode) {
+      state.searchMode = false;
+      state.searchIds = [];
+      state.searchKey = "";
+      state.searchLoading = false;
+      state.searchHasMore = false;
+      state.searchReqId += 1;
+      renderAll();
+    } else renderAll();
+  }
+
   function canAutoRefresh() {
     if (document.visibilityState !== "visible") return false;
     if (state.cardPopDocId != null || tagMenuId != null) return false;
@@ -234,6 +446,19 @@
   }
 
   function visibleDocs() {
+    if (state.searchMode) {
+      const out = [];
+      for (const id of state.searchIds) {
+        const d = state.docMap.get(id);
+        if (!d) continue;
+        const tids = d.tags || [];
+        if (state.needsTags && tids.length > 0) continue;
+        const year = String(d.created || "").slice(0, 4);
+        if (state.years.size && !state.years.has(year)) continue;
+        out.push(d);
+      }
+      return out;
+    }
     const terms = state.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const inc = [...state.includeTags];
     const exc = [...state.excludeTags];
@@ -314,6 +539,7 @@
         pendingMutations -= 1;
         mutationEpoch += 1;
         state.etag = null;
+        state.searchCache.clear();
         // Reconcile with an authoritative bootstrap once the mutation queue is empty.
         if (pendingMutations === 0) loadData(true, true, true);
       }
@@ -367,7 +593,7 @@
     wrap.classList.remove("hidden");
     $("#selectedTagsCount").textContent = `${chips.length}`;
     $("#selectedTagChips").innerHTML = chips.map(({ kind, t }) => kind === "inc"
-      ? `<span class="filter-chip tag-chip" role="button" tabindex="0" data-sel-rm-inc="${t.id}" style="--h:${hue(t.name)}" title="Remove filter">${esc(t.name)}</span>`
+      ? `<span class="filter-chip tag-chip" role="button" tabindex="0" data-sel-rm-inc="${t.id}" style="--h:${tagHue(t)}" title="Remove filter">${esc(t.name)}</span>`
       : `<span class="filter-chip excluded" role="button" tabindex="0" data-sel-rm-exc="${t.id}" title="Remove filter">not ${esc(t.name)}</span>`
     ).join("");
   }
@@ -393,7 +619,7 @@
     $("#tagList").innerHTML = shown.map((t) => {
       const inc = state.includeTags.has(t.id), exc = state.excludeTags.has(t.id);
       return `<div class="tag-row ${inc ? "active" : ""} ${exc ? "excluded" : ""}" data-tag-id="${t.id}" draggable="true" title="${esc(t.name)} — click to include, shift-click to exclude, drag onto a card to tag it">
-        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="tag-dot" style="--h:${tagHue(t)}"></span>
         <span class="tag-name">${esc(t.name)}</span>
         <span class="tag-count">${tagCount(t.id)}</span>
         <button class="tag-excl" data-excl="${t.id}" title="Exclude documents with this tag">⊘</button>
@@ -420,7 +646,7 @@
     const chips = [];
     for (const id of state.includeTags) {
       const t = tagObj(id); if (!t) continue;
-      chips.push(`<span class="filter-chip tag-chip" style="--h:${hue(t.name)}">${esc(t.name)}<button data-rm-inc="${id}" title="Remove">✕</button></span>`);
+      chips.push(`<span class="filter-chip tag-chip" style="--h:${tagHue(t)}">${esc(t.name)}<button data-rm-inc="${id}" title="Remove">✕</button></span>`);
     }
     for (const id of state.excludeTags) {
       const t = tagObj(id); if (!t) continue;
@@ -431,7 +657,7 @@
     }
     if (state.needsTags) chips.push(`<span class="filter-chip">Untagged<button data-rm-untagged title="Remove">✕</button></span>`);
     if (state.search.trim()) chips.push(`<span class="filter-chip">search: ${esc(state.search.trim())}<button data-rm-search title="Remove">✕</button></span>`);
-    if (!chips.length) { $("#activeFilters").innerHTML = `<span class="muted">Tip: click a tag to filter, shift-click to exclude, or drag a card onto a tag to tag it.</span>`; return; }
+    if (!chips.length) { $("#activeFilters").innerHTML = `<span class="muted">Tip: click a tag to filter, shift-click to exclude, or use + on a card to tag it.</span>`; return; }
     $("#activeFilters").innerHTML = chips.join("") + (chips.length > 1 ? `<button class="link-btn" id="clearAllInline">Clear all</button>` : "");
   }
 
@@ -468,16 +694,24 @@
     const sameOrder = newIds.length > 0 && newIds.length === state.visibleIds.length &&
       newIds.every((id, i) => id === state.visibleIds[i]);
     state.visibleIds = newIds;
-    const total = state.docs.length;
-    $("#resultMeta").innerHTML = list.length === total
-      ? `<b>${total}</b> documents`
-      : `<b>${list.length}</b> of ${total} documents`;
+    if (state.searchMode) {
+      const searching = state.searchLoading && !list.length;
+      $("#resultMeta").innerHTML = searching
+        ? `Searching OCR text…`
+        : `<b>${list.length}</b>${state.searchTotal ? ` of ${state.searchTotal}` : ""} result${state.searchTotal === 1 ? "" : "s"}`;
+    } else {
+      const total = state.docs.length;
+      $("#resultMeta").innerHTML = list.length === total
+        ? `<b>${total}</b> documents`
+        : `<b>${list.length}</b> of ${total} documents`;
+    }
     $("#untaggedCount").textContent = state.docs.filter((d) => !(d.tags || []).length).length;
     $("#needsBtn").classList.toggle("active", state.needsTags);
 
     if (!list.length) {
       gridEl.innerHTML = "";
-      $("#emptyState").classList.remove("hidden");
+      $("#emptyState").classList.toggle("hidden", state.searchMode && state.searchLoading);
+      updateSentinel();
       return;
     }
     $("#emptyState").classList.add("hidden");
@@ -487,6 +721,7 @@
         const card = gridEl.querySelector(`.card[data-doc-id="${d.id}"]`);
         if (card) updateCardEl(card, d);
       }
+      updateSentinel();
       return;
     }
     gridEl.innerHTML = list.map((d) => {
@@ -509,6 +744,7 @@
       const card = gridEl.querySelector(`.card[data-doc-id="${d.id}"]`);
       if (card) updateCardEl(card, d);
     }
+    updateSentinel();
   }
 
   function renderBulkBar() {
@@ -571,6 +807,199 @@
       else if (e.key === "Escape") { e.preventDefault(); finish(false); }
     };
     input.onblur = () => finish(true);
+  }
+
+  // ---------- Editable metadata (created, correspondent, document type) ----------
+  async function patchDocFields(docId, fields) {
+    const d = state.docMap.get(docId);
+    if (!d) return false;
+    mutationEpoch += 1;
+    pendingMutations += 1;
+    if ("title" in fields) d.title = fields.title;
+    if ("created" in fields) d.created = fields.created;
+    if ("correspondent" in fields) d.correspondent = fields.correspondent;
+    if ("document_type" in fields) d.document_type = fields.document_type;
+    renderAll();
+    return enqueueMutation(async () => {
+      try {
+        const res = await api(`/api/documents/${docId}/`, jsonReq("PATCH", fields));
+        if (res && typeof res === "object") {
+          if ("title" in res) d.title = res.title;
+          if ("created" in res) d.created = res.created;
+          if ("correspondent" in res) d.correspondent = res.correspondent;
+          if ("document_type" in res) d.document_type = res.document_type;
+        }
+        toast("Document updated");
+        renderAll();
+        return true;
+      } catch (e) {
+        toast("Update failed: " + e.message + " — refreshing from Paperless", "error");
+        return false;
+      } finally {
+        pendingMutations -= 1;
+        mutationEpoch += 1;
+        state.etag = null;
+        state.searchCache.clear();
+        if (pendingMutations === 0) loadData(true, true, true);
+      }
+    });
+  }
+
+  const dp = { open: false, year: 0, month: 0 };
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const fmtDate = (y, m, d) => `${y}-${pad2(m + 1)}-${pad2(d)}`;
+  function openDatePicker() {
+    const d = state.docMap.get(state.activeDocId);
+    if (!d) return;
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d.created || ""));
+    const now = new Date();
+    dp.year = m ? Number(m[1]) : now.getFullYear();
+    dp.month = m ? Number(m[2]) - 1 : now.getMonth();
+    dp.open = true;
+    $("#datePicker").classList.remove("hidden");
+    renderDatePicker();
+  }
+  function closeDatePicker() {
+    dp.open = false;
+    const el = $("#datePicker");
+    if (el) el.classList.add("hidden");
+  }
+  function renderDatePicker() {
+    const d = state.docMap.get(state.activeDocId);
+    const sel = d ? String(d.created || "").slice(0, 10) : "";
+    const first = new Date(dp.year, dp.month, 1);
+    const startDow = (first.getDay() + 6) % 7; // Monday first
+    const daysInMonth = new Date(dp.year, dp.month + 1, 0).getDate();
+    const now = new Date();
+    const todayStr = fmtDate(now.getFullYear(), now.getMonth(), now.getDate());
+    const cells = [];
+    let py = dp.year, pm = dp.month - 1;
+    if (pm < 0) { pm = 11; py -= 1; }
+    const prevDays = new Date(py, pm + 1, 0).getDate();
+    for (let i = startDow - 1; i >= 0; i--) cells.push({ y: py, m: pm, d: prevDays - i, out: true });
+    for (let day = 1; day <= daysInMonth; day++) cells.push({ y: dp.year, m: dp.month, d: day, out: false });
+    while (cells.length < 42) {
+      const last = cells[cells.length - 1];
+      let ny = last.y, nm = last.m, nd = last.d + 1;
+      if (nd > new Date(ny, nm + 1, 0).getDate()) { nd = 1; nm += 1; if (nm > 11) { nm = 0; ny += 1; } }
+      cells.push({ y: ny, m: nm, d: nd, out: true });
+    }
+    $("#dpTitle").textContent = first.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    $("#dpGrid").innerHTML = cells.map((c) => {
+      const ds = fmtDate(c.y, c.m, c.d);
+      const cls = ["dp-day", c.out ? "out" : "", ds === sel ? "selected" : "", ds === todayStr ? "today" : ""].filter(Boolean).join(" ");
+      return `<button type="button" class="${cls}" data-dp-date="${ds}">${c.d}</button>`;
+    }).join("");
+  }
+  function shiftDatePicker(delta) {
+    dp.month += delta;
+    if (dp.month < 0) { dp.month = 11; dp.year -= 1; }
+    if (dp.month > 11) { dp.month = 0; dp.year += 1; }
+    renderDatePicker();
+  }
+
+  let corrIdx = 0;
+  function corrItems() {
+    const q = ($("#corrInput").value || "").trim().toLowerCase();
+    const all = [{ id: "", name: "None" }].concat(
+      [...state.correspondents.entries()]
+        .map(([id, name]) => ({ id: String(id), name }))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
+    );
+    return all.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 40);
+  }
+  function renderCorrList() {
+    const items = corrItems();
+    const box = $("#corrList");
+    if (!items.length) { box.innerHTML = `<div class="suggest-item" style="cursor:default"><span class="si-name muted">No correspondent matches</span></div>`; }
+    else {
+      if (corrIdx >= items.length) corrIdx = 0;
+      box.innerHTML = items.map((c, i) =>
+        `<div class="suggest-item ${i === corrIdx ? "hl" : ""}" data-corr-id="${c.id}"><span class="si-name">${esc(c.name)}</span></div>`
+      ).join("");
+    }
+    box.classList.remove("hidden");
+  }
+  function hideCorrList() {
+    corrIdx = 0;
+    const box = $("#corrList");
+    if (box) box.classList.add("hidden");
+  }
+  function selectCorr(value) {
+    const docId = state.activeDocId;
+    const d = state.docMap.get(docId);
+    if (!d) return;
+    const items = [{ id: "", name: "None" }].concat([...state.correspondents.entries()].map(([id, name]) => ({ id: String(id), name })));
+    const chosen = items.find((c) => c.id === String(value));
+    const id = value === "" || value == null ? null : Number(value);
+    const input = $("#corrInput");
+    input.value = chosen && id != null ? chosen.name : "";
+    input.blur();
+    hideCorrList();
+    if ((d.correspondent ?? null) === id) return;
+    patchDocFields(docId, { correspondent: id });
+  }
+  function clearCorr() {
+    const docId = state.activeDocId;
+    if (!docId) return;
+    $("#corrInput").value = "";
+    hideCorrList();
+    patchDocFields(docId, { correspondent: null });
+  }
+  function renderTypeOptions() {
+    const sel = $("#typeSelect");
+    if (!sel) return;
+    if (document.activeElement === sel) return;
+    const d = state.docMap.get(state.activeDocId);
+    const cur = d && d.document_type != null ? String(d.document_type) : "";
+    const opts = ['<option value="">— None —</option>'].concat(
+      [...state.docTypes.entries()]
+        .sort((a, b) => a[1].localeCompare(b[1], undefined, { sensitivity: "base" }))
+        .map(([id, name]) => `<option value="${id}">${esc(name)}</option>`)
+    );
+    sel.innerHTML = opts.join("");
+    sel.value = cur;
+  }
+
+  // ---------- Tag color picker ----------
+  const TAG_PALETTE = ["#a6cee3", "#7c8cff", "#b2df8a", "#33a02c", "#fb9a99", "#e31a1c", "#fdbf6f", "#ff7f00", "#cab2d6", "#6a3d9a", "#c7b27a", "#8c8c8c"];
+  let colorTagId = null;
+  let pickedColor = "#7c8cff";
+  function renderColorSwatches() {
+    $("#tagColorSwatches").innerHTML = TAG_PALETTE.map((c) =>
+      `<button type="button" class="color-swatch ${c.toLowerCase() === pickedColor ? "selected" : ""}" style="background:${c}" data-color="${c}" title="${c}" aria-label="Color ${c}"></button>`
+    ).join("");
+  }
+  function openTagColor(id) {
+    const t = tagObj(id);
+    if (!t) return;
+    colorTagId = id;
+    pickedColor = /^#[0-9a-fA-F]{6}$/.test(t.color || "") ? t.color.toLowerCase() : "#7c8cff";
+    $("#tagColorText").innerHTML = `Color for “<b>${esc(t.name)}</b>”. It applies everywhere the tag appears.`;
+    renderColorSwatches();
+    $("#tagColorCustom").value = pickedColor;
+    $("#tagColorModal").classList.remove("hidden");
+    setTimeout(() => $("#tagColorSave").focus(), 30);
+  }
+  function closeTagColor() {
+    colorTagId = null;
+    $("#tagColorModal").classList.add("hidden");
+  }
+  async function saveTagColor() {
+    const id = colorTagId;
+    const t = id != null ? tagObj(id) : null;
+    const color = /^#[0-9a-fA-F]{6}$/.test(pickedColor) ? pickedColor.toLowerCase() : "";
+    if (!t || !color) { closeTagColor(); return; }
+    if ((t.color || "").toLowerCase() === color) { closeTagColor(); return; }
+    try {
+      await api(`/api/tags/${id}/`, jsonReq("PATCH", { color }));
+      t.color = color;
+      closeTagColor();
+      toast(`Updated color for “${t.name}”`);
+      renderAll();
+    } catch (e) {
+      toast("Color update failed: " + e.message, "error");
+    }
   }
 
   function cardPopCard() { return state.cardPopDocId != null ? state.docMap.get(state.cardPopDocId) : null; }
@@ -744,6 +1173,7 @@
         pendingMutations -= 1;
         mutationEpoch += 1;
         state.etag = null;
+        state.searchCache.clear();
         if (pendingMutations === 0) loadData(true, true, true);
       }
     });
@@ -764,6 +1194,7 @@
         pendingMutations -= 1;
         mutationEpoch += 1;
         state.etag = null;
+        state.searchCache.clear();
         if (pendingMutations === 0) await loadData(true, true, true);
         if (state.trashOpen) loadTrashPanel();
       }
@@ -839,7 +1270,7 @@
       }
       const t = it.tag;
       return `<div class="suggest-item ${hl}" data-pop-i="${i}">
-        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="tag-dot" style="--h:${tagHue(t)}"></span>
         <span class="si-name">${esc(t.name)}</span>
         <span class="si-state">+ add</span>
       </div>`;
@@ -919,6 +1350,8 @@
     $("#drawerBackdrop").classList.remove("hidden");
     $("#docTitleInput").classList.add("hidden");
     $("#docTitle").classList.remove("hidden");
+    closeDatePicker();
+    hideCorrList();
     syncDrawer(true);
     $("#docTagInput").value = "";
     hideSuggest();
@@ -927,6 +1360,8 @@
   function closeDoc() {
     state.drawerOpen = false;
     state.activeDocId = null;
+    closeDatePicker();
+    hideCorrList();
     $("#drawer").classList.add("hidden");
     $("#drawerBackdrop").classList.add("hidden");
     $("#docPreview").src = "about:blank";
@@ -948,6 +1383,12 @@
     if (typeName(d)) meta.push(`<span class="meta-pill">${esc(typeName(d))}</span>`);
     if (d.page_count) meta.push(`<span class="meta-pill">${d.page_count} page${d.page_count > 1 ? "s" : ""}</span>`);
     $("#docMeta").innerHTML = meta.join("");
+    $("#editCreatedValue").textContent = String(d.created || "").slice(0, 10) || "—";
+    const corrInput = $("#corrInput");
+    if (corrInput && document.activeElement !== corrInput) corrInput.value = corrName(d);
+    const corrClear = $("#corrClear");
+    if (corrClear) corrClear.style.visibility = d.correspondent != null ? "visible" : "hidden";
+    renderTypeOptions();
     const base = state.paperlessUrl || `${location.protocol}//${location.hostname}:8000`;
     $("#openInPaperless").href = `${base}/documents/${d.id}/details`;
     $("#downloadDoc").href = `/api/documents/${d.id}/download/`;
@@ -971,7 +1412,7 @@
     container.innerHTML = sorted.map((id) => {
       const t = tagObj(id);
       const name = t ? t.name : `#${id}`;
-      return `<span class="tag-chip" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
+      return `<span class="tag-chip" style="--h:${tagHueById(id, name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
     }).join("");
   }
 
@@ -1017,7 +1458,7 @@
       }
       const t = it.tag;
       return `<div class="suggest-item ${hl}" data-i="${i}" data-sug-tag="${t.id}">
-        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="tag-dot" style="--h:${tagHue(t)}"></span>
         <span class="si-name">${esc(t.name)}</span>
         <span class="si-state">${it.kind === "remove" ? "✕ remove" : "+ add"}</span>
       </div>`;
@@ -1131,7 +1572,7 @@
       });
     $("#triageTags").innerHTML = sorted.map((t) => {
       const on = cur.has(t.id);
-      return `<button class="toggle-chip ${on ? "on" : ""}" data-ttag="${t.id}" style="--h:${hue(t.name)}">
+      return `<button class="toggle-chip ${on ? "on" : ""}" data-ttag="${t.id}" style="--h:${tagHue(t)}">
         <span class="tg-dot"></span><span class="tg-name">${esc(t.name)}</span><span class="tg-check">✓</span>
       </button>`;
     }).join("") || `<span class="muted">No matching tag — press Enter to create it.</span>`;
@@ -1140,8 +1581,20 @@
   // ---------- Event wiring ----------
   function bind() {
     // topbar
-    $("#searchInput").addEventListener("input", (e) => { state.search = e.target.value; renderActiveFilters(); renderGrid(); });
-    $("#sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; renderGrid(); });
+    let searchTimer = null;
+    $("#searchInput").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      renderActiveFilters();
+      clearTimeout(searchTimer);
+      if (!state.search.trim()) { applyFiltersChanged(); return; }
+      renderGrid();
+      searchTimer = setTimeout(() => startSearch(), 220);
+    });
+    $("#sortSelect").addEventListener("change", (e) => {
+      state.sort = e.target.value;
+      if (state.search.trim()) startSearch();
+      else renderGrid();
+    });
     $("#refreshBtn").addEventListener("click", () => { state.etag = null; loadData(true); });
     $("#retryBtn").addEventListener("click", () => { state.etag = null; loadData(true, true); });
     $("#trashPanelBtn").addEventListener("click", openTrashPanel);
@@ -1174,7 +1627,7 @@
       document.body.classList.remove("sidebar-open");
       $("#sidebarBackdrop").classList.add("hidden");
     });
-    $("#needsBtn").addEventListener("click", () => { state.needsTags = !state.needsTags; renderAll(); });
+    $("#needsBtn").addEventListener("click", () => { state.needsTags = !state.needsTags; applyFiltersChanged(); });
     $("#triageBtn").addEventListener("click", () => openTriage());
 
     // tag search + create
@@ -1204,7 +1657,7 @@
     $("#matchModeBtn").addEventListener("click", () => {
       state.matchAll = !state.matchAll;
       $("#matchModeBtn").textContent = state.matchAll ? "Match all" : "Match any";
-      renderAll();
+      applyFiltersChanged();
     });
     $("#clearFilters").addEventListener("click", clearFilters);
     $("#emptyClear").addEventListener("click", clearFilters);
@@ -1289,14 +1742,14 @@
       if (!b) return;
       const y = b.dataset.year;
       if (state.years.has(y)) state.years.delete(y); else state.years.add(y);
-      renderAll();
+      applyFiltersChanged();
     });
 
     $("#selectedTagChips").addEventListener("click", (e) => {
       const inc = e.target.closest("[data-sel-rm-inc]");
-      if (inc) { state.includeTags.delete(Number(inc.dataset.selRmInc)); renderAll(); return; }
+      if (inc) { state.includeTags.delete(Number(inc.dataset.selRmInc)); applyFiltersChanged(); return; }
       const exc = e.target.closest("[data-sel-rm-exc]");
-      if (exc) { state.excludeTags.delete(Number(exc.dataset.selRmExc)); renderAll(); }
+      if (exc) { state.excludeTags.delete(Number(exc.dataset.selRmExc)); applyFiltersChanged(); }
     });
     $("#selectedTagChips").addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
@@ -1310,13 +1763,13 @@
     $("#activeFilters").addEventListener("click", (e) => {
       if (e.target.closest("#clearAllInline")) { clearFilters(); return; }
       const inc = e.target.closest("[data-rm-inc]");
-      if (inc) { state.includeTags.delete(Number(inc.dataset.rmInc)); renderAll(); return; }
+      if (inc) { state.includeTags.delete(Number(inc.dataset.rmInc)); applyFiltersChanged(); return; }
       const exc = e.target.closest("[data-rm-exc]");
-      if (exc) { state.excludeTags.delete(Number(exc.dataset.rmExc)); renderAll(); return; }
+      if (exc) { state.excludeTags.delete(Number(exc.dataset.rmExc)); applyFiltersChanged(); return; }
       const yr = e.target.closest("[data-rm-year]");
-      if (yr) { state.years.delete(yr.dataset.rmYear); renderAll(); return; }
-      if (e.target.closest("[data-rm-untagged]")) { state.needsTags = false; renderAll(); return; }
-      if (e.target.closest("[data-rm-search]")) { state.search = ""; $("#searchInput").value = ""; renderAll(); return; }
+      if (yr) { state.years.delete(yr.dataset.rmYear); applyFiltersChanged(); return; }
+      if (e.target.closest("[data-rm-untagged]")) { state.needsTags = false; applyFiltersChanged(); return; }
+      if (e.target.closest("[data-rm-search]")) { state.search = ""; $("#searchInput").value = ""; applyFiltersChanged(); return; }
     });
 
     // doc grid: clicks, checkbox, tag chips, open, drag
@@ -1458,6 +1911,7 @@
       const action = item.dataset.tagAction;
       closeTagMenu();
       if (action === "rename") openTagRename(id);
+      else if (action === "color") openTagColor(id);
       else if (action === "delete") openTagDelete(id);
     });
     document.addEventListener("click", (e) => {
@@ -1475,6 +1929,20 @@
     $("#tagDeleteCancel").addEventListener("click", closeTagDelete);
     $("#tagDeleteOk").addEventListener("click", confirmTagDelete);
     $("#tagDeleteModal").addEventListener("mousedown", (e) => { if (e.target === $("#tagDeleteModal")) closeTagDelete(); });
+    $("#tagColorCancel").addEventListener("click", closeTagColor);
+    $("#tagColorSave").addEventListener("click", saveTagColor);
+    $("#tagColorModal").addEventListener("mousedown", (e) => { if (e.target === $("#tagColorModal")) closeTagColor(); });
+    $("#tagColorSwatches").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-color]");
+      if (!b) return;
+      pickedColor = b.dataset.color.toLowerCase();
+      $("#tagColorCustom").value = pickedColor;
+      renderColorSwatches();
+    });
+    $("#tagColorCustom").addEventListener("input", (e) => {
+      pickedColor = e.target.value.toLowerCase();
+      renderColorSwatches();
+    });
 
     // bulk bar
     $("#bulkClearBtn").addEventListener("click", () => { state.selected.clear(); renderGrid(); renderBulkBar(); });
@@ -1511,6 +1979,66 @@
     $("#closeDrawerBtn").addEventListener("click", closeDoc);
     $("#renameDocBtn").addEventListener("click", startDrawerTitleEdit);
     $("#drawerBackdrop").addEventListener("click", closeDoc);
+    // editable metadata
+    $("#editCreatedBtn").addEventListener("click", () => { if (dp.open) closeDatePicker(); else openDatePicker(); });
+    $("#dpPrev").addEventListener("click", () => shiftDatePicker(-1));
+    $("#dpNext").addEventListener("click", () => shiftDatePicker(1));
+    $("#dpCancel").addEventListener("click", closeDatePicker);
+    $("#dpToday").addEventListener("click", () => {
+      const now = new Date();
+      const ds = fmtDate(now.getFullYear(), now.getMonth(), now.getDate());
+      closeDatePicker();
+      if (state.activeDocId != null) patchDocFields(state.activeDocId, { created: ds });
+    });
+    $("#dpGrid").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-dp-date]");
+      if (!b || state.activeDocId == null) return;
+      const ds = b.dataset.dpDate;
+      closeDatePicker();
+      const d = state.docMap.get(state.activeDocId);
+      if (d && String(d.created || "").slice(0, 10) === ds) return;
+      patchDocFields(state.activeDocId, { created: ds });
+    });
+    document.addEventListener("click", (e) => {
+      if (dp.open && !e.target.closest("#datePicker") && !e.target.closest("#editCreatedBtn")) closeDatePicker();
+    });
+    const corrInput = $("#corrInput");
+    corrInput.addEventListener("focus", () => { corrIdx = 0; renderCorrList(); });
+    corrInput.addEventListener("input", () => { corrIdx = 0; renderCorrList(); });
+    corrInput.addEventListener("blur", () => setTimeout(() => {
+      hideCorrList();
+      const d = state.docMap.get(state.activeDocId);
+      if (d) corrInput.value = corrName(d);
+    }, 140));
+    corrInput.addEventListener("keydown", (e) => {
+      const box = $("#corrList");
+      const open = !box.classList.contains("hidden");
+      const items = corrItems();
+      const n = Math.max(1, items.length);
+      if (e.key === "ArrowDown") { e.preventDefault(); if (!open) renderCorrList(); corrIdx = (corrIdx + 1) % n; renderCorrList(); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); corrIdx = (corrIdx - 1 + n) % n; renderCorrList(); return; }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const it = items[corrIdx] || items[0];
+        if (it) selectCorr(it.id);
+        return;
+      }
+      if (e.key === "Escape") { e.stopPropagation(); hideCorrList(); corrInput.blur(); return; }
+    });
+    $("#corrList").addEventListener("mousedown", (e) => {
+      const it = e.target.closest("[data-corr-id]");
+      if (!it) return;
+      e.preventDefault();
+      selectCorr(it.dataset.corrId);
+    });
+    $("#corrClear").addEventListener("click", clearCorr);
+    $("#typeSelect").addEventListener("change", (e) => {
+      if (state.activeDocId == null) return;
+      const d = state.docMap.get(state.activeDocId);
+      const id = e.target.value ? Number(e.target.value) : null;
+      if (d && (d.document_type ?? null) === id) return;
+      patchDocFields(state.activeDocId, { document_type: id });
+    });
     $("#prevDocBtn").addEventListener("click", () => stepDoc(-1));
     $("#nextDocBtn").addEventListener("click", () => stepDoc(1));
     $("#triageFromDrawer").addEventListener("click", () => { const id = state.activeDocId; closeDoc(); openTriage(id); });
@@ -1605,7 +2133,10 @@
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
       if (e.key === "Escape") {
+        if (dp.open) { closeDatePicker(); return; }
+        if (!$("#corrList").classList.contains("hidden")) { hideCorrList(); return; }
         if (!$("#trashPanel").classList.contains("hidden")) { closeTrashPanel(); return; }
+        if (!$("#tagColorModal").classList.contains("hidden")) { closeTagColor(); return; }
         if (!$("#tagRenameModal").classList.contains("hidden")) { closeTagRename(); return; }
         if (!$("#tagDeleteModal").classList.contains("hidden")) { closeTagDelete(); return; }
         if (!$("#confirmModal").classList.contains("hidden")) { closeTrashModal(); return; }
@@ -1643,12 +2174,12 @@
   function toggleInclude(id) {
     if (state.excludeTags.has(id)) state.excludeTags.delete(id);
     if (state.includeTags.has(id)) state.includeTags.delete(id); else state.includeTags.add(id);
-    renderAll();
+    applyFiltersChanged();
   }
   function toggleExclude(id) {
     if (state.includeTags.has(id)) state.includeTags.delete(id);
     if (state.excludeTags.has(id)) state.excludeTags.delete(id); else state.excludeTags.add(id);
-    renderAll();
+    applyFiltersChanged();
   }
   function clearFilters() {
     state.includeTags.clear();
@@ -1657,7 +2188,7 @@
     state.search = "";
     state.needsTags = false;
     $("#searchInput").value = "";
-    renderAll();
+    applyFiltersChanged();
   }
 
   // ---------- Init ----------
@@ -1668,6 +2199,14 @@
     } catch (_) {}
     bind();
     loadData();
+    if ("IntersectionObserver" in window) {
+      const io = new IntersectionObserver((entries) => {
+        for (const en of entries) if (en.isIntersecting) loadNextSearchPage();
+      }, { rootMargin: "700px 0px" });
+      const sentinel = $("#gridSentinel");
+      if (sentinel) io.observe(sentinel);
+    }
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
     setInterval(() => maybeAutoRefresh(15000), 20000);
     window.addEventListener("focus", () => maybeAutoRefresh(12000));
     document.addEventListener("visibilitychange", () => {

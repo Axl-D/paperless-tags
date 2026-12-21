@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import datetime
 import hashlib
 import hmac
 import json
@@ -38,6 +39,7 @@ STREAM_CHUNK = 65536
 UPSTREAM_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "120"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "32"))
 COOKIE_NAME = "pt_session"
+VERSION = "0.1.0"
 SESSION_TTL = 30 * 24 * 3600
 LOGIN_WINDOW = 300
 LOGIN_MAX_FAILS = 15
@@ -60,6 +62,8 @@ CSP = (
     "font-src 'self'; "
     "base-uri 'none'; "
     "form-action 'self'; "
+    "worker-src 'self'; "
+    "manifest-src 'self'; "
     "frame-ancestors 'self'"
 )
 
@@ -208,16 +212,49 @@ def validate_mutation(method: str, path: str, payload):
 
     if method == "PATCH":
         if RE_DOC.fullmatch(path):
-            if not payload or set(payload) != {"title"}:
+            if not payload:
                 raise PermissionError("fields not allowed")
-            t = payload["title"]
-            if not isinstance(t, str) or not t.strip() or len(t) > 512:
-                raise ValueError("invalid title")
-            return json.dumps({"title": t.strip()}).encode("utf-8")
+            allowed = {"title", "created", "correspondent", "document_type"}
+            if not set(payload) <= allowed:
+                raise PermissionError("fields not allowed")
+            clean = {}
+            if "title" in payload:
+                t = payload["title"]
+                if not isinstance(t, str) or not t.strip() or len(t) > 512:
+                    raise ValueError("invalid title")
+                clean["title"] = t.strip()
+            if "created" in payload:
+                c = payload["created"]
+                if not isinstance(c, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", c):
+                    raise ValueError("invalid created date")
+                try:
+                    datetime.date.fromisoformat(c)
+                except ValueError:
+                    raise ValueError("invalid created date")
+                clean["created"] = c
+            for f in ("correspondent", "document_type"):
+                if f in payload:
+                    v = payload[f]
+                    if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
+                        raise ValueError(f"invalid {f}")
+                    clean[f] = v
+            if not clean:
+                raise ValueError("no fields to update")
+            return json.dumps(clean).encode("utf-8")
         if RE_TAG.fullmatch(path):
-            if not payload or set(payload) != {"name"} or not _valid_name(payload["name"]):
-                raise ValueError("invalid tag rename body")
-            return json.dumps({"name": payload["name"].strip()}).encode("utf-8")
+            if not payload:
+                raise PermissionError("fields not allowed")
+            fields = set(payload)
+            if fields == {"name"}:
+                if not _valid_name(payload["name"]):
+                    raise ValueError("invalid tag rename body")
+                return json.dumps({"name": payload["name"].strip()}).encode("utf-8")
+            if fields == {"color"}:
+                c = payload["color"]
+                if not isinstance(c, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+                    raise ValueError("invalid tag color")
+                return json.dumps({"color": c.lower()}).encode("utf-8")
+            raise PermissionError("fields not allowed")
         raise PermissionError("endpoint not allowed")
 
     if method == "POST":
@@ -267,6 +304,78 @@ def validate_mutation(method: str, path: str, payload):
 def validate_read(method: str, path: str):
     if not RE_DOC_ASSET.fullmatch(path):
         raise PermissionError("endpoint not allowed")
+
+
+DOC_SEARCH_ORDERING = {"-created", "created", "-added", "title", "-title"}
+DOC_SEARCH_FIELDS = "id,title,created,added,tags,correspondent,document_type,page_count,original_file_name"
+
+
+def parse_doc_search(query: str) -> dict:
+    """Validate the hybrid search query and build the upstream Paperless params."""
+    qs = urllib.parse.parse_qs(query)
+
+    def one(k: str, default: str = "") -> str:
+        return (qs.get(k) or [default])[0]
+
+    q = one("q").strip()
+    if len(q) > 200:
+        raise ValueError("query too long")
+
+    def int_opt(k: str, default: int, lo: int, hi: int) -> int:
+        raw = one(k, str(default))
+        try:
+            n = int(raw)
+        except ValueError:
+            raise ValueError(f"invalid {k}")
+        if n < lo or n > hi:
+            raise ValueError(f"invalid {k}")
+        return n
+
+    page = int_opt("page", 1, 1, 500)
+    page_size = int_opt("page_size", 48, 1, 100)
+    ordering = one("ordering", "-created")
+    if ordering not in DOC_SEARCH_ORDERING:
+        raise ValueError("invalid ordering")
+
+    def int_list(k: str, max_n: int = 50) -> list[int]:
+        raw = one(k).strip()
+        if not raw:
+            return []
+        parts = raw.split(",")
+        if len(parts) > max_n:
+            raise ValueError(f"too many {k}")
+        out = []
+        for part in parts:
+            part = part.strip()
+            if not part.isdigit() or int(part) <= 0:
+                raise ValueError(f"invalid {k}")
+            out.append(int(part))
+        return out
+
+    inc = int_list("inc")
+    exc = int_list("exc")
+    match = one("match", "all")
+    if match not in ("all", "any"):
+        raise ValueError("invalid match")
+    year = one("year", "").strip()
+    if year and not re.fullmatch(r"\d{4}", year):
+        raise ValueError("invalid year")
+
+    params = {
+        "fields": DOC_SEARCH_FIELDS,
+        "ordering": ordering,
+        "page_size": page_size,
+        "page": page,
+    }
+    if q:
+        params["query"] = q
+    if inc:
+        params["tags__id__all" if match == "all" else "tags__id__in"] = ",".join(map(str, inc))
+    if exc:
+        params["tags__id__none"] = ",".join(map(str, exc))
+    if year:
+        params["created__year"] = year
+    return params
 
 
 # ---------- Bootstrap cache ----------
@@ -460,6 +569,12 @@ MIME = {
     ".ico": "image/x-icon",
     ".json": "application/json; charset=utf-8",
     ".webmanifest": "application/manifest+json",
+}
+
+# Unauthenticated static assets: PWA shell files and icons.
+PUBLIC_STATIC = {
+    "/manifest.webmanifest", "/sw.js",
+    "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon.svg",
 }
 
 
@@ -784,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path == "/healthz":
-            return self.send_json({"ok": True})
+            return self.send_json({"ok": True, "version": VERSION})
         if path in ("/login", "/login.html"):
             if self.check_auth():
                 self.send_response(302)
@@ -793,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             return self.serve_static("/login.html")
-        if path in ("/login.css", "/login.js"):
+        if path in ("/login.css", "/login.js") or path in PUBLIC_STATIC:
             return self.serve_static(path)
         if not self.require_auth():
             return
@@ -886,6 +1001,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(e)}, status=502)
             return self.send_json({"count": len(items), "results": items})
 
+        if path == "/api/doc-search":
+            sess = self.current_session()
+            if not sess:
+                return self.send_json({"error": "authentication required"}, status=401)
+            try:
+                params = parse_doc_search(parsed.query)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+            req = urllib.request.Request(
+                BASE + "/api/documents/?" + urllib.parse.urlencode(params),
+                headers={"Authorization": f"Token {sess['token']}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    td = json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    return self.expire_session()
+                return self.send_json({"error": f"search failed ({e.code})"}, status=502)
+            except Exception as e:  # noqa: BLE001
+                return self.send_json({"error": str(e)}, status=502)
+            results = td.get("results") if isinstance(td, dict) else None
+            if not isinstance(results, list):
+                return self.send_json({"error": "unexpected search response"}, status=502)
+            keys = ("id", "title", "created", "added", "tags", "correspondent", "document_type", "page_count", "original_file_name")
+            docs = [{k: d.get(k) for k in keys} for d in results if isinstance(d, dict)]
+            return self.send_json({
+                "count": td.get("count"),
+                "page": params["page"],
+                "page_size": params["page_size"],
+                "has_more": bool(td.get("next")),
+                "results": docs,
+            })
+
         if path.startswith("/api/"):
             try:
                 validate_read("GET", path)
@@ -897,10 +1046,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
-            return self.send_json({"ok": True})
+            return self.send_json({"ok": True, "version": VERSION})
         if path in ("/login", "/login.html"):
             return self.serve_static("/login.html")
-        if path in ("/login.css", "/login.js"):
+        if path in ("/login.css", "/login.js") or path in PUBLIC_STATIC:
             return self.serve_static(path)
         if not self.require_auth():
             return

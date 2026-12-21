@@ -40,4 +40,7 @@
     err.textContent = msg;
     err.hidden = false;
   }
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
 })();
