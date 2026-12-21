@@ -235,7 +235,7 @@
     }
     $("#tagList").innerHTML = shown.map((t) => {
       const inc = state.includeTags.has(t.id), exc = state.excludeTags.has(t.id);
-      return `<div class="tag-row ${inc ? "active" : ""} ${exc ? "excluded" : ""}" data-tag-id="${t.id}" title="${esc(t.name)} — click to include, shift-click to exclude, drop cards here to tag">
+      return `<div class="tag-row ${inc ? "active" : ""} ${exc ? "excluded" : ""}" data-tag-id="${t.id}" draggable="true" title="${esc(t.name)} — click to include, shift-click to exclude, drag onto a card to tag it">
         <span class="tag-dot" style="--h:${hue(t.name)}"></span>
         <span class="tag-name">${esc(t.name)}</span>
         <span class="tag-count">${tagCount(t.id)}</span>
@@ -789,11 +789,28 @@
       }
     });
     let dragDepth = 0;
+    tagList.addEventListener("dragstart", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (!row) return;
+      e.dataTransfer.setData("application/x-pt-tag", row.dataset.tagId);
+      e.dataTransfer.effectAllowed = "copy";
+      row.classList.add("dragging");
+    });
+    tagList.addEventListener("dragend", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (row) row.classList.remove("dragging");
+      document.querySelectorAll(".card.drop-hover").forEach((c) => c.classList.remove("drop-hover"));
+    });
+    const isTagDrag = (e) => {
+      try { return Array.from(e.dataTransfer.types || []).includes("application/x-pt-tag"); } catch (_) { return false; }
+    };
     tagList.addEventListener("dragenter", (e) => {
+      if (isTagDrag(e)) return;
       const row = e.target.closest(".tag-row");
       if (row) { e.preventDefault(); row.classList.add("drop-hover"); }
     });
     tagList.addEventListener("dragover", (e) => {
+      if (isTagDrag(e)) return;
       const row = e.target.closest(".tag-row");
       if (row) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; row.classList.add("drop-hover"); }
     });
@@ -802,6 +819,7 @@
       if (row) row.classList.remove("drop-hover");
     });
     tagList.addEventListener("drop", (e) => {
+      if (isTagDrag(e)) return;
       const row = e.target.closest(".tag-row");
       if (!row) return;
       e.preventDefault();
@@ -904,6 +922,34 @@
     grid.addEventListener("dragend", (e) => {
       const card = e.target.closest(".card");
       if (card) card.classList.remove("dragging");
+    });
+    // tag dragged from sidebar onto a card -> add tag to that document
+    const isTagDragEvent = (e) => {
+      try { return Array.from(e.dataTransfer.types || []).includes("application/x-pt-tag"); } catch (_) { return false; }
+    };
+    grid.addEventListener("dragenter", (e) => {
+      if (!isTagDragEvent(e)) return;
+      const card = e.target.closest(".card");
+      if (card) { e.preventDefault(); card.classList.add("drop-hover"); }
+    });
+    grid.addEventListener("dragover", (e) => {
+      if (!isTagDragEvent(e)) return;
+      const card = e.target.closest(".card");
+      if (card) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; card.classList.add("drop-hover"); }
+    });
+    grid.addEventListener("dragleave", (e) => {
+      if (!isTagDragEvent(e)) return;
+      const card = e.target.closest(".card");
+      if (card) card.classList.remove("drop-hover");
+    });
+    grid.addEventListener("drop", (e) => {
+      if (!isTagDragEvent(e)) return;
+      const card = e.target.closest(".card");
+      if (!card) return;
+      e.preventDefault();
+      card.classList.remove("drop-hover");
+      const tagId = Number(e.dataTransfer.getData("application/x-pt-tag"));
+      if (tagId && state.tagsMap.has(tagId)) addTag([Number(card.dataset.docId)], tagId);
     });
     grid.addEventListener("error", (e) => {
       const img = e.target;
