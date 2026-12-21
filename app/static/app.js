@@ -32,6 +32,10 @@
     triagePreviewDocId: null,
     suggestIdx: 0,
     loading: false,
+    editMode: false,
+    cardPopDocId: null,
+    cardPopQuery: "",
+    cardPopIdx: 0,
   };
 
   // ---------- API helpers ----------
@@ -70,6 +74,12 @@
     const t = tagObj(id);
     const name = t ? t.name : `#${id}`;
     return `<span class="tag-chip ${extra}" data-tag-id="${id}" style="--h:${hue(name)}" title="${esc(name)}">${esc(name)}</span>`;
+  }
+
+  function editableTagChip(id, docId) {
+    const t = tagObj(id);
+    const name = t ? t.name : `#${id}`;
+    return `<span class="tag-chip editable" data-remove-doc-tag="${docId}" data-tag-id="${id}" style="--h:${hue(name)}" title="Remove “${esc(name)}” from this document">${esc(name)}<span class="chip-x">✕</span></span>`;
   }
 
   // ---------- Data loading ----------
@@ -274,6 +284,7 @@
       const sel = state.selected.has(d.id);
       const yr = String(d.created || "").slice(0, 10);
       const corr = corrName(d);
+      const em = state.editMode;
       return `<article class="card ${sel ? "selected" : ""}" data-doc-id="${d.id}" draggable="true" tabindex="0">
         <label class="card-check" title="Select"><input type="checkbox" data-check="${d.id}" ${sel ? "checked" : ""}></label>
         <div class="card-thumb">
@@ -281,12 +292,13 @@
           ${d.page_count ? `<span class="page-badge">${d.page_count}p</span>` : ""}
         </div>
         <div class="card-body">
-          <h3 class="card-title">${esc(d.title || "Untitled")}</h3>
+          <h3 class="card-title" data-title-for="${d.id}">${esc(d.title || "Untitled")}</h3>
           <div class="card-meta"><span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}</div>
           <div class="card-tags">
-            ${shownTags.map((id) => tagChip(id)).join("")}
+            ${shownTags.map((id) => em ? editableTagChip(id, d.id) : tagChip(id)).join("")}
             ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
-            ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}
+            ${!tids.length && !em ? `<span class="tag-chip none">untagged</span>` : ""}
+            <button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
           </div>
         </div>
       </article>`;
@@ -309,6 +321,160 @@
     renderBulkBar();
     if (state.drawerOpen) syncDrawer();
     if (state.triageOn) syncTriage();
+    if (state.cardPopDocId != null) {
+      if (!state.docMap.has(state.cardPopDocId)) closeCardPop();
+      else { positionCardPop(); renderCardPopList(); }
+    }
+  }
+
+  // ---------- Edit mode: title rename + quick add popover ----------
+  function toggleEditMode(force) {
+    state.editMode = typeof force === "boolean" ? force : !state.editMode;
+    document.body.classList.toggle("edit-mode", state.editMode);
+    $("#editModeBtn").classList.toggle("active", state.editMode);
+    try { localStorage.setItem("pt-edit", state.editMode ? "1" : "0"); } catch (_) {}
+    closeCardPop();
+    if (state.drawerOpen) renderDocTagChips();
+    renderGrid();
+  }
+
+  function beginTitleEdit(docId, h3) {
+    const d = state.docMap.get(docId);
+    if (!d) return;
+    const input = document.createElement("input");
+    input.className = "card-title-input";
+    input.value = d.title || "";
+    input.setAttribute("aria-label", "Document title");
+    h3.replaceWith(input);
+    input.focus();
+    input.select();
+    let finished = false;
+    const finish = async (save) => {
+      if (finished) return;
+      finished = true;
+      const val = input.value.trim();
+      if (save && val && val !== (d.title || "")) {
+        try {
+          await api(`/api/documents/${docId}/`, jsonReq("PATCH", { title: val }));
+          d.title = val;
+          toast(`Renamed to “${val.length > 60 ? val.slice(0, 57) + "…" : val}”`);
+        } catch (e) {
+          toast("Rename failed: " + e.message, "error");
+        }
+      }
+      renderAll();
+    };
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur", () => finish(true));
+    input.addEventListener("click", (e) => e.stopPropagation());
+  }
+
+  function cardPopCard() { return state.cardPopDocId != null ? state.docMap.get(state.cardPopDocId) : null; }
+
+  function cardPopOptions() {
+    const d = cardPopCard();
+    if (!d) return [];
+    const cur = new Set(d.tags || []);
+    const q = state.cardPopQuery.trim().toLowerCase();
+    const matches = state.tags
+      .filter((t) => !cur.has(t.id) && (!q || t.name.toLowerCase().includes(q)))
+      .sort((a, b) => {
+        const c = tagCount(b.id) - tagCount(a.id);
+        return c !== 0 ? c : a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      });
+    const items = matches.slice(0, 10).map((t) => ({ kind: "add", tag: t }));
+    const exact = matches.find((t) => t.name.toLowerCase() === q);
+    if (q && !exact) items.unshift({ kind: "create", name: state.cardPopQuery.trim() });
+    return items;
+  }
+
+  function renderCardPopList() {
+    const items = cardPopOptions();
+    const box = $("#cardTagPopList");
+    if (!items.length) {
+      box.innerHTML = `<div class="suggest-item" style="cursor:default"><span class="si-name muted">No tags left to add</span></div>`;
+      return;
+    }
+    if (state.cardPopIdx >= items.length) state.cardPopIdx = 0;
+    box.innerHTML = items.map((it, i) => {
+      const hl = i === state.cardPopIdx ? "hl" : "";
+      if (it.kind === "create") {
+        return `<div class="suggest-item create ${hl}" data-pop-i="${i}"><span class="si-name">Create “<b>${esc(it.name)}</b>”</span><span class="si-state">new tag</span></div>`;
+      }
+      const t = it.tag;
+      return `<div class="suggest-item ${hl}" data-pop-i="${i}">
+        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="si-name">${esc(t.name)}</span>
+        <span class="si-state">+ add</span>
+      </div>`;
+    }).join("");
+  }
+
+  function positionCardPop() {
+    if (state.cardPopDocId == null) return;
+    const pop = $("#cardTagPopover");
+    const anchor = document.querySelector(`[data-add-tag-for="${state.cardPopDocId}"]`);
+    if (!anchor) { closeCardPop(); return; }
+    const r = anchor.getBoundingClientRect();
+    const w = 264;
+    const left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+    let top = r.bottom + 6;
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+    requestAnimationFrame(() => {
+      if (state.cardPopDocId == null) return;
+      const ph = pop.offsetHeight;
+      if (top + ph > window.innerHeight - 8) {
+        top = Math.max(8, r.top - ph - 6);
+        pop.style.top = top + "px";
+      }
+    });
+  }
+
+  function openCardPop(docId) {
+    if (state.cardPopDocId === docId) { closeCardPop(); return; }
+    state.cardPopDocId = docId;
+    state.cardPopQuery = "";
+    state.cardPopIdx = 0;
+    const inp = $("#cardTagPopInput");
+    inp.value = "";
+    $("#cardTagPopover").classList.remove("hidden");
+    positionCardPop();
+    renderCardPopList();
+    inp.focus();
+  }
+
+  function closeCardPop() {
+    state.cardPopDocId = null;
+    state.cardPopQuery = "";
+    $("#cardTagPopover").classList.add("hidden");
+  }
+
+  async function acceptCardPop(i) {
+    const items = cardPopOptions();
+    const it = items[i];
+    if (!it) return;
+    const docId = state.cardPopDocId;
+    if (docId == null) return;
+    try {
+      const t = it.kind === "create" ? await ensureTag(it.name) : it.tag;
+      if (!t) return;
+      await addTag([docId], t.id);
+      if (state.cardPopDocId === docId) {
+        state.cardPopQuery = "";
+        state.cardPopIdx = 0;
+        $("#cardTagPopInput").value = "";
+        positionCardPop();
+        renderCardPopList();
+        $("#cardTagPopInput").focus();
+      }
+    } catch (e) {
+      toast("Could not add tag: " + e.message, "error");
+    }
   }
 
   // ---------- Drawer ----------
@@ -361,6 +527,7 @@
     if (!d) return;
     const tids = d.tags || [];
     const container = $("#docTags");
+    const em = state.editMode;
     if (!tids.length) {
       container.innerHTML = `<span class="tag-chip none">No tags yet — add one below</span>`;
       return;
@@ -369,7 +536,7 @@
     container.innerHTML = sorted.map((id) => {
       const t = tagObj(id);
       const name = t ? t.name : `#${id}`;
-      return `<span class="tag-chip" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
+      return `<span class="tag-chip ${em ? "editable" : ""}" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
     }).join("");
   }
 
@@ -555,6 +722,7 @@
       document.body.classList.remove("sidebar-open");
       $("#sidebarBackdrop").classList.add("hidden");
     });
+    $("#editModeBtn").addEventListener("click", () => toggleEditMode());
     $("#needsBtn").addEventListener("click", () => { state.needsTags = !state.needsTags; renderAll(); });
     $("#triageBtn").addEventListener("click", () => openTriage());
 
@@ -665,6 +833,18 @@
     // doc grid: clicks, checkbox, tag chips, open, drag
     const grid = $("#docGrid");
     grid.addEventListener("click", (e) => {
+      const addBtn = e.target.closest(".card .add-pill[data-add-tag-for]");
+      if (addBtn) {
+        e.stopPropagation();
+        openCardPop(Number(addBtn.dataset.addTagFor));
+        return;
+      }
+      const rmChip = e.target.closest(".card .tag-chip[data-remove-doc-tag]");
+      if (rmChip) {
+        e.stopPropagation();
+        removeTag([Number(rmChip.dataset.removeDocTag)], Number(rmChip.dataset.tagId));
+        return;
+      }
       const chip = e.target.closest(".card .tag-chip[data-tag-id]");
       if (chip) {
         e.stopPropagation();
@@ -682,13 +862,21 @@
       }
       if (e.target.closest(".card-check")) return;
       const card = e.target.closest(".card");
-      if (card) openDoc(Number(card.dataset.docId));
+      if (!card) return;
+      const docId = Number(card.dataset.docId);
+      if (state.editMode) {
+        const titleEl = e.target.closest(".card-title");
+        if (titleEl) { e.preventDefault(); beginTitleEdit(docId, titleEl); }
+        return;
+      }
+      openDoc(docId);
     });
     grid.addEventListener("keydown", (e) => {
       const card = e.target.closest(".card");
-      if (card && e.key === "Enter") openDoc(Number(card.dataset.docId));
+      if (card && e.key === "Enter" && !state.editMode) openDoc(Number(card.dataset.docId));
     });
     grid.addEventListener("dragstart", (e) => {
+      if (e.target.closest(".card-title-input")) { e.preventDefault(); return; }
       const card = e.target.closest(".card");
       if (!card) return;
       const id = Number(card.dataset.docId);
@@ -747,9 +935,11 @@
     $("#nextDocBtn").addEventListener("click", () => stepDoc(1));
     $("#triageFromDrawer").addEventListener("click", () => { const id = state.activeDocId; closeDoc(); openTriage(id); });
     $("#docTags").addEventListener("click", (e) => {
+      if (!state.activeDocId) return;
       const b = e.target.closest("[data-remove-tag]");
-      if (!b || !state.activeDocId) return;
-      removeTag([state.activeDocId], Number(b.dataset.removeTag));
+      if (b) { removeTag([state.activeDocId], Number(b.dataset.removeTag)); return; }
+      const chip = e.target.closest(".tag-chip.editable");
+      if (chip && chip.dataset.chipId) removeTag([state.activeDocId], Number(chip.dataset.chipId));
     });
     const docTagInput = $("#docTagInput");
     docTagInput.addEventListener("input", () => { state.suggestIdx = 0; renderSuggest(); });
@@ -809,11 +999,35 @@
       } catch (err) { toast("Could not add tag: " + err.message, "error"); }
     });
 
+    // quick-add tag popover on cards
+    const popInp = $("#cardTagPopInput");
+    popInp.addEventListener("input", () => { state.cardPopQuery = popInp.value; state.cardPopIdx = 0; renderCardPopList(); });
+    popInp.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      const items = cardPopOptions();
+      if (e.key === "ArrowDown") { e.preventDefault(); if (items.length) { state.cardPopIdx = (state.cardPopIdx + 1) % items.length; renderCardPopList(); } }
+      else if (e.key === "ArrowUp") { e.preventDefault(); if (items.length) { state.cardPopIdx = (state.cardPopIdx - 1 + items.length) % items.length; renderCardPopList(); } }
+      else if (e.key === "Enter") { e.preventDefault(); acceptCardPop(state.cardPopIdx); }
+      else if (e.key === "Escape") { e.preventDefault(); closeCardPop(); }
+    });
+    $("#cardTagPopList").addEventListener("mousedown", (e) => {
+      const it = e.target.closest("[data-pop-i]");
+      if (!it) return;
+      e.preventDefault();
+      acceptCardPop(Number(it.dataset.popI));
+    });
+    document.addEventListener("click", (e) => {
+      if (state.cardPopDocId == null) return;
+      if (e.target.closest("#cardTagPopover") || e.target.closest("[data-add-tag-for]")) return;
+      closeCardPop();
+    });
+
     // global keyboard
     document.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
       if (e.key === "Escape") {
+        if (state.cardPopDocId != null && !state.triageOn) { closeCardPop(); return; }
         if (state.triageOn) { if (typing && e.target.id === "triageTagFilter" && ttf.value) { ttf.value = ""; state.triageFilter = ""; renderTriageTags(); return; } closeTriage(); return; }
         if (!typing && state.drawerOpen) { closeDoc(); return; }
         if (!typing && state.selected.size) { state.selected.clear(); renderGrid(); renderBulkBar(); return; }
@@ -868,7 +1082,12 @@
     try {
       const saved = localStorage.getItem("pt-theme");
       if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
+      state.editMode = localStorage.getItem("pt-edit") === "1";
     } catch (_) {}
+    if (state.editMode) {
+      document.body.classList.add("edit-mode");
+      $("#editModeBtn").classList.add("active");
+    }
     bind();
     loadData();
   }

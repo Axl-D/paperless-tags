@@ -33,6 +33,9 @@
   <button id="needsBtn" class="ghost-btn" title="Show documents with no tags">
     <span class="dot-ind"></span>Untagged <span id="untaggedCount" class="count-pill">0</span>
   </button>
+  <button id="editModeBtn" class="ghost-btn edit-toggle" title="Edit mode: click pills to remove, click titles to rename, quick-add with +">
+    <span class="switch"><span class="knob"></span></span>Edit
+  </button>
   <button id="triageBtn" class="primary-btn">
     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
     Triage
@@ -172,6 +175,11 @@
       <div class="hint-row"><span>Click a tag to toggle</span><span>·</span><span>← / → navigate</span><span>·</span><span>Esc exits</span></div>
     </div>
   </div>
+</div>
+
+<div id="cardTagPopover" class="card-tag-pop hidden">
+  <input id="cardTagPopInput" placeholder="Filter or create a tag…" autocomplete="off" spellcheck="false">
+  <div id="cardTagPopList" class="suggest"></div>
 </div>
 
 <div id="toasts" class="toasts"></div>
