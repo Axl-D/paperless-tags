@@ -362,6 +362,7 @@ kbd {
 .card .tag-chip:has(.chip-x:hover) {
   border-color: color-mix(in srgb, var(--danger) 72%, transparent);
   background: color-mix(in srgb, var(--danger) 17%, transparent);
+  color: var(--danger);
 }
 .tag-chip.add-pill {
   border: 1px dashed var(--muted-2); background: transparent; color: var(--muted);
