@@ -917,39 +917,75 @@
       const ids = state.selected.has(id) ? [...state.selected] : [id];
       e.dataTransfer.setData("text/plain", JSON.stringify(ids));
       e.dataTransfer.effectAllowed = "copy";
-      card.classList.add("dragging");
+      if (state.selected.has(id)) {
+        state.selected.forEach((sid) => {
+          const c = grid.querySelector(`.card[data-doc-id="${sid}"]`);
+          if (c) c.classList.add("dragging");
+        });
+      } else {
+        card.classList.add("dragging");
+      }
+      if (ids.length > 1) {
+        const ghost = document.createElement("div");
+        ghost.className = "drag-ghost";
+        ghost.textContent = `${ids.length} documents`;
+        document.body.appendChild(ghost);
+        e.dataTransfer.setDragImage(ghost, 14, 14);
+        state.dragGhost = ghost;
+      }
     });
     grid.addEventListener("dragend", (e) => {
-      const card = e.target.closest(".card");
-      if (card) card.classList.remove("dragging");
+      grid.querySelectorAll(".card.dragging").forEach((c) => c.classList.remove("dragging"));
+      if (state.dragGhost) { state.dragGhost.remove(); state.dragGhost = null; }
     });
     // tag dragged from sidebar onto a card -> add tag to that document
     const isTagDragEvent = (e) => {
       try { return Array.from(e.dataTransfer.types || []).includes("application/x-pt-tag"); } catch (_) { return false; }
     };
+    const tagDropTargets = (e) => {
+      const hovered = e.target.closest(".card");
+      if (!hovered) return [];
+      if (state.selected.size) {
+        return [...state.selected]
+          .map((id) => grid.querySelector(`.card[data-doc-id="${id}"]`))
+          .filter(Boolean);
+      }
+      return [hovered];
+    };
+    const clearCardDropHover = () => grid.querySelectorAll(".card.drop-hover").forEach((c) => c.classList.remove("drop-hover"));
     grid.addEventListener("dragenter", (e) => {
       if (!isTagDragEvent(e)) return;
-      const card = e.target.closest(".card");
-      if (card) { e.preventDefault(); card.classList.add("drop-hover"); }
+      const targets = tagDropTargets(e);
+      if (!targets.length) return;
+      e.preventDefault();
+      clearCardDropHover();
+      targets.forEach((c) => c.classList.add("drop-hover"));
     });
     grid.addEventListener("dragover", (e) => {
       if (!isTagDragEvent(e)) return;
-      const card = e.target.closest(".card");
-      if (card) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; card.classList.add("drop-hover"); }
+      const targets = tagDropTargets(e);
+      if (!targets.length) { clearCardDropHover(); return; }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      const want = new Set(targets);
+      grid.querySelectorAll(".card.drop-hover").forEach((c) => { if (!want.has(c)) c.classList.remove("drop-hover"); });
+      targets.forEach((c) => c.classList.add("drop-hover"));
     });
     grid.addEventListener("dragleave", (e) => {
       if (!isTagDragEvent(e)) return;
-      const card = e.target.closest(".card");
-      if (card) card.classList.remove("drop-hover");
+      const to = e.relatedTarget;
+      if (!to || !grid.contains(to)) clearCardDropHover();
     });
     grid.addEventListener("drop", (e) => {
       if (!isTagDragEvent(e)) return;
-      const card = e.target.closest(".card");
-      if (!card) return;
+      const targets = tagDropTargets(e);
+      if (!targets.length) return;
       e.preventDefault();
-      card.classList.remove("drop-hover");
+      clearCardDropHover();
       const tagId = Number(e.dataTransfer.getData("application/x-pt-tag"));
-      if (tagId && state.tagsMap.has(tagId)) addTag([Number(card.dataset.docId)], tagId);
+      if (!tagId || !state.tagsMap.has(tagId)) return;
+      const ids = state.selected.size ? [...state.selected] : [Number(targets[0].dataset.docId)];
+      addTag(ids, tagId);
     });
     grid.addEventListener("error", (e) => {
       const img = e.target;
