@@ -278,9 +278,38 @@
   }
 
   // ---------- Grid ----------
+  function cardTagsInner(d) {
+    const tids = d.tags || [];
+    const shownTags = tids.slice(0, 4);
+    const more = tids.length - shownTags.length;
+    return `<button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
+      ${shownTags.map((id) => cardTagChip(id, d.id)).join("")}
+      ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
+      ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}`;
+  }
+
+  function updateCardEl(card, d) {
+    const sel = state.selected.has(d.id);
+    card.classList.toggle("selected", sel);
+    const chk = card.querySelector("input[data-check]");
+    if (chk) chk.checked = sel;
+    const titleEl = card.querySelector(".card-title");
+    if (titleEl) titleEl.textContent = d.title || "Untitled";
+    const yr = String(d.created || "").slice(0, 10);
+    const corr = corrName(d);
+    const metaEl = card.querySelector(".card-meta");
+    if (metaEl) metaEl.innerHTML = `<span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}`;
+    const tagsEl = card.querySelector(".card-tags");
+    if (tagsEl) tagsEl.innerHTML = cardTagsInner(d);
+  }
+
   function renderGrid() {
     const list = visibleDocs();
-    state.visibleIds = list.map((d) => d.id);
+    const newIds = list.map((d) => d.id);
+    const gridEl = $("#docGrid");
+    const sameOrder = newIds.length > 0 && newIds.length === state.visibleIds.length &&
+      newIds.every((id, i) => id === state.visibleIds[i]);
+    state.visibleIds = newIds;
     const total = state.docs.length;
     $("#resultMeta").innerHTML = list.length === total
       ? `<b>${total}</b> documents`
@@ -289,18 +318,21 @@
     $("#needsBtn").classList.toggle("active", state.needsTags);
 
     if (!list.length) {
-      $("#docGrid").innerHTML = "";
+      gridEl.innerHTML = "";
       $("#emptyState").classList.remove("hidden");
       return;
     }
     $("#emptyState").classList.add("hidden");
-    $("#docGrid").innerHTML = list.map((d) => {
-      const tids = d.tags || [];
-      const shownTags = tids.slice(0, 4);
-      const more = tids.length - shownTags.length;
+    if (sameOrder && gridEl.children.length === list.length) {
+      // Same cards in the same order: patch in place so thumbnails never reload/flash.
+      for (const d of list) {
+        const card = gridEl.querySelector(`.card[data-doc-id="${d.id}"]`);
+        if (card) updateCardEl(card, d);
+      }
+      return;
+    }
+    gridEl.innerHTML = list.map((d) => {
       const sel = state.selected.has(d.id);
-      const yr = String(d.created || "").slice(0, 10);
-      const corr = corrName(d);
       return `<article class="card ${sel ? "selected" : ""}" data-doc-id="${d.id}" draggable="true" tabindex="0">
         <label class="card-check" title="Select"><input type="checkbox" data-check="${d.id}" ${sel ? "checked" : ""}></label>
         <div class="card-thumb">
@@ -309,16 +341,16 @@
         </div>
         <div class="card-body">
           <h3 class="card-title" data-title-for="${d.id}">${esc(d.title || "Untitled")}</h3>
-          <div class="card-meta"><span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}</div>
-          <div class="card-tags">
-            <button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
-            ${shownTags.map((id) => cardTagChip(id, d.id)).join("")}
-            ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
-            ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}
-          </div>
+          <div class="card-meta"></div>
+          <div class="card-tags"></div>
         </div>
       </article>`;
     }).join("");
+    // fill dynamic bits from the just-updated state
+    for (const d of list) {
+      const card = gridEl.querySelector(`.card[data-doc-id="${d.id}"]`);
+      if (card) updateCardEl(card, d);
+    }
   }
 
   function renderBulkBar() {
@@ -344,15 +376,17 @@
     }
   }
 
-  // ---------- Inline title rename + quick add popover ----------
-  function beginTitleEdit(docId, h3) {
-    const d = state.docMap.get(docId);
+  // ---------- Drawer title rename + quick add popover ----------
+  function startDrawerTitleEdit() {
+    const d = state.docMap.get(state.activeDocId);
     if (!d) return;
-    const input = document.createElement("input");
-    input.className = "card-title-input";
+    const h2 = $("#docTitle");
+    const input = $("#docTitleInput");
+    if (!h2 || !input) return;
+    if (!input.classList.contains("hidden")) { input.focus(); return; }
     input.value = d.title || "";
-    input.setAttribute("aria-label", "Document title");
-    h3.replaceWith(input);
+    h2.classList.add("hidden");
+    input.classList.remove("hidden");
     input.focus();
     input.select();
     let finished = false;
@@ -360,9 +394,11 @@
       if (finished) return;
       finished = true;
       const val = input.value.trim();
+      input.classList.add("hidden");
+      h2.classList.remove("hidden");
       if (save && val && val !== (d.title || "")) {
         try {
-          await api(`/api/documents/${docId}/`, jsonReq("PATCH", { title: val }));
+          await api(`/api/documents/${d.id}/`, jsonReq("PATCH", { title: val }));
           d.title = val;
           toast(`Renamed to “${val.length > 60 ? val.slice(0, 57) + "…" : val}”`);
         } catch (e) {
@@ -371,13 +407,12 @@
       }
       renderAll();
     };
-    input.addEventListener("keydown", (e) => {
+    input.onkeydown = (e) => {
       e.stopPropagation();
       if (e.key === "Enter") { e.preventDefault(); finish(true); }
       else if (e.key === "Escape") { e.preventDefault(); finish(false); }
-    });
-    input.addEventListener("blur", () => finish(true));
-    input.addEventListener("click", (e) => e.stopPropagation());
+    };
+    input.onblur = () => finish(true);
   }
 
   function cardPopCard() { return state.cardPopDocId != null ? state.docMap.get(state.cardPopDocId) : null; }
@@ -492,6 +527,8 @@
     state.drawerOpen = true;
     $("#drawer").classList.remove("hidden");
     $("#drawerBackdrop").classList.remove("hidden");
+    $("#docTitleInput").classList.add("hidden");
+    $("#docTitle").classList.remove("hidden");
     syncDrawer(true);
     $("#docTagInput").value = "";
     hideSuggest();
@@ -503,6 +540,8 @@
     $("#drawer").classList.add("hidden");
     $("#drawerBackdrop").classList.add("hidden");
     $("#docPreview").src = "about:blank";
+    $("#docTitleInput").classList.add("hidden");
+    $("#docTitle").classList.remove("hidden");
   }
 
   function syncDrawer(resetPreview = false) {
@@ -900,17 +939,13 @@
       if (e.target.closest(".card-check")) return;
       const card = e.target.closest(".card");
       if (!card) return;
-      const docId = Number(card.dataset.docId);
-      const titleEl = e.target.closest(".card-title");
-      if (titleEl) { e.preventDefault(); beginTitleEdit(docId, titleEl); return; }
-      openDoc(docId);
+      openDoc(Number(card.dataset.docId));
     });
     grid.addEventListener("keydown", (e) => {
       const card = e.target.closest(".card");
-      if (card && e.key === "Enter" && !e.target.closest(".card-title-input")) openDoc(Number(card.dataset.docId));
+      if (card && e.key === "Enter") openDoc(Number(card.dataset.docId));
     });
     grid.addEventListener("dragstart", (e) => {
-      if (e.target.closest(".card-title-input")) { e.preventDefault(); return; }
       const card = e.target.closest(".card");
       if (!card) return;
       const id = Number(card.dataset.docId);
@@ -1028,6 +1063,7 @@
 
     // drawer
     $("#closeDrawerBtn").addEventListener("click", closeDoc);
+    $("#renameDocBtn").addEventListener("click", startDrawerTitleEdit);
     $("#drawerBackdrop").addEventListener("click", closeDoc);
     $("#prevDocBtn").addEventListener("click", () => stepDoc(-1));
     $("#nextDocBtn").addEventListener("click", () => stepDoc(1));
