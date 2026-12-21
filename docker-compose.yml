@@ -1,0 +1,29 @@
+services:
+  paperless-tags:
+    build: .
+    image: paperless-tags:1
+    container_name: paperless-tags
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PAPERLESS_URL: http://paperless:8000
+      PORT: "8092"
+    ports:
+      - "192.168.1.170:8092:8092"
+      - "100.67.101.6:8092:8092"
+    networks:
+      - default
+      - paperless
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  paperless:
+    external: true
+    name: paperless_default

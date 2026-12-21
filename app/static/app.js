@@ -1,0 +1,876 @@
+/* Paperless Tags — POC SPA */
+(() => {
+  "use strict";
+
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const hue = (name) => { let h = 0; for (const ch of String(name || "")) h = (h * 31 + ch.codePointAt(0)) % 360; return h; };
+
+  const state = {
+    docs: [],
+    docMap: new Map(),
+    tags: [],
+    tagsMap: new Map(),
+    correspondents: new Map(),
+    docTypes: new Map(),
+    includeTags: new Set(),
+    excludeTags: new Set(),
+    years: new Set(),
+    matchAll: true,
+    search: "",
+    tagSearch: "",
+    sort: "created-desc",
+    needsTags: false,
+    selected: new Set(),
+    visibleIds: [],
+    activeDocId: null,
+    drawerOpen: false,
+    triageOn: false,
+    triageIds: [],
+    triageIdx: 0,
+    triageFilter: "",
+    triagePreviewDocId: null,
+    suggestIdx: 0,
+    loading: false,
+  };
+
+  // ---------- API helpers ----------
+  async function api(path, opts = {}) {
+    const res = await fetch(path, opts);
+    if (!res.ok) {
+      let msg = `${res.status}`;
+      try { const t = await res.text(); msg = t.slice(0, 200) || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    if (res.status === 204) return null;
+    const ct = res.headers.get("Content-Type") || "";
+    return ct.includes("json") ? res.json() : res.text();
+  }
+  const jsonReq = (method, body) => ({
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  let toastTimer = 0;
+  function toast(msg, kind = "") {
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = msg;
+    $("#toasts").appendChild(el);
+    setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .2s"; setTimeout(() => el.remove(), 220); }, kind === "error" ? 4200 : 2200);
+  }
+
+  function corrName(d) { return state.correspondents.get(d.correspondent) || ""; }
+  function typeName(d) { return state.docTypes.get(d.document_type) || ""; }
+  function tagObj(id) { return state.tagsMap.get(id); }
+  function tagName(id) { const t = state.tagsMap.get(id); return t ? t.name : ""; }
+  function docTags(d) { return d.tags || []; }
+  function tagChip(id, extra = "") {
+    const t = tagObj(id);
+    const name = t ? t.name : `#${id}`;
+    return `<span class="tag-chip ${extra}" data-tag-id="${id}" style="--h:${hue(name)}" title="${esc(name)}">${esc(name)}</span>`;
+  }
+
+  // ---------- Data loading ----------
+  async function loadData(refresh = false) {
+    if (state.loading) return;
+    state.loading = true;
+    try {
+      const data = await api("/api/bootstrap" + (refresh ? "?refresh=1" : ""));
+      if (data.error) throw new Error(data.error);
+      state.docs = data.documents || [];
+      state.docMap = new Map(state.docs.map((d) => [d.id, d]));
+      state.tags = (data.tags || []).map((t) => ({ ...t }));
+      state.tagsMap = new Map(state.tags.map((t) => [t.id, t]));
+      state.correspondents = new Map((data.correspondents || []).map((c) => [c.id, c.name]));
+      state.docTypes = new Map((data.document_types || []).map((c) => [c.id, c.name]));
+      // prune stale ids from filters/selection
+      for (const id of [...state.includeTags]) if (!state.tagsMap.has(id)) state.includeTags.delete(id);
+      for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
+      for (const id of [...state.selected]) if (!state.docMap.has(id)) state.selected.delete(id);
+      renderAll();
+      if (refresh) toast(`Refreshed — ${state.docs.length} documents`);
+    } catch (e) {
+      toast("Could not load Paperless: " + e.message, "error");
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  // ---------- Filtering ----------
+  function tagCount(id) {
+    let n = 0;
+    for (const d of state.docs) if ((d.tags || []).includes(id)) n++;
+    return n;
+  }
+
+  function visibleDocs() {
+    const terms = state.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const inc = [...state.includeTags];
+    const exc = [...state.excludeTags];
+    let out = state.docs.filter((d) => {
+      const tids = d.tags || [];
+      if (state.needsTags && tids.length > 0) return false;
+      const year = String(d.created || "").slice(0, 4);
+      if (state.years.size && !state.years.has(year)) return false;
+      if (inc.length) {
+        if (state.matchAll) {
+          for (const t of inc) if (!tids.includes(t)) return false;
+        } else if (!inc.some((t) => tids.includes(t))) return false;
+      }
+      for (const t of exc) if (tids.includes(t)) return false;
+      if (terms.length) {
+        const hay = [d.title || "", corrName(d), typeName(d), year, d.original_file_name || "", ...tids.map(tagName)].join(" ").toLowerCase();
+        for (const term of terms) if (!hay.includes(term)) return false;
+      }
+      return true;
+    });
+    const s = state.sort;
+    out.sort((a, b) => {
+      if (s === "created-asc") return String(a.created).localeCompare(String(b.created));
+      if (s === "added-desc") return String(b.added || "").localeCompare(String(a.added || ""));
+      if (s === "title-asc") return String(a.title || "").localeCompare(String(b.title || ""), undefined, { sensitivity: "base" });
+      if (s === "title-desc") return String(b.title || "").localeCompare(String(a.title || ""), undefined, { sensitivity: "base" });
+      return String(b.created).localeCompare(String(a.created));
+    });
+    return out;
+  }
+
+  // ---------- Mutations ----------
+  async function ensureTag(name) {
+    const clean = String(name || "").trim().replace(/\s+/g, " ");
+    if (!clean) return null;
+    const existing = state.tags.find((t) => t.name.toLowerCase() === clean.toLowerCase());
+    if (existing) return existing;
+    const created = await api("/api/tags/", jsonReq("POST", { name: clean }));
+    const t = { id: created.id, name: created.name || clean, color: created.color, document_count: 0 };
+    state.tags.push(t);
+    state.tagsMap.set(t.id, t);
+    return t;
+  }
+
+  function mutateDocsTag(docIds, tagId, add) {
+    const changes = [];
+    for (const id of docIds) {
+      const d = state.docMap.get(id);
+      if (!d) continue;
+      const cur = d.tags || [];
+      const has = cur.includes(tagId);
+      if (add === has) continue;
+      const next = add ? [...cur, tagId] : cur.filter((t) => t !== tagId);
+      d.tags = next;
+      changes.push({ id, tags: next });
+    }
+    if (!changes.length) return Promise.resolve(0);
+    renderAll();
+    const t = tagObj(tagId);
+    const label = t ? `“${t.name}”` : "tag";
+    return Promise.all(changes.map((c) =>
+      api(`/api/documents/${c.id}/`, jsonReq("PATCH", { tags: c.tags }))
+    )).then(() => {
+      toast(`${add ? "Added" : "Removed"} ${label} ${add ? "to" : "from"} ${changes.length} document${changes.length > 1 ? "s" : ""}`);
+      return changes.length;
+    }).catch(async (e) => {
+      toast("Save failed: " + e.message, "error");
+      await loadData(true);
+      return 0;
+    });
+  }
+
+  function addTag(docIds, tagId) { return mutateDocsTag(docIds, tagId, true); }
+  function removeTag(docIds, tagId) { return mutateDocsTag(docIds, tagId, false); }
+  function toggleTagOnDoc(docId, tagId) {
+    const d = state.docMap.get(docId);
+    if (!d) return Promise.resolve(0);
+    const has = (d.tags || []).includes(tagId);
+    return mutateDocsTag([docId], tagId, !has);
+  }
+
+  // ---------- Sidebar ----------
+  function renderSidebarTags() {
+    const q = state.tagSearch.trim().toLowerCase();
+    const sorted = [...state.tags].sort((a, b) => {
+      const ca = tagCount(a.id), cb = tagCount(b.id);
+      if (cb !== ca) return cb - ca;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+    const shown = sorted.filter((t) => !q || t.name.toLowerCase().includes(q));
+    $("#tagTotal").textContent = `${state.tags.length}`;
+    $("#allTagsList").innerHTML = sorted.map((t) => `<option value="${esc(t.name)}"></option>`).join("");
+    if (!state.tags.length) {
+      $("#tagList").innerHTML = `<div class="tag-empty">No tags yet — create one above.</div>`;
+      return;
+    }
+    if (!shown.length) {
+      $("#tagList").innerHTML = `<div class="tag-empty">No tag matches “${esc(state.tagSearch)}”. Press Enter to create it.</div>`;
+      return;
+    }
+    $("#tagList").innerHTML = shown.map((t) => {
+      const inc = state.includeTags.has(t.id), exc = state.excludeTags.has(t.id);
+      return `<div class="tag-row ${inc ? "active" : ""} ${exc ? "excluded" : ""}" data-tag-id="${t.id}" title="${esc(t.name)} — click to include, shift-click to exclude, drop cards here to tag">
+        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="tag-name">${esc(t.name)}</span>
+        <span class="tag-count">${tagCount(t.id)}</span>
+        <button class="tag-excl" data-excl="${t.id}" title="Exclude documents with this tag">⊘</button>
+      </div>`;
+    }).join("");
+  }
+
+  function renderYears() {
+    const counts = new Map();
+    for (const d of state.docs) {
+      const y = String(d.created || "").slice(0, 4);
+      if (!y) continue;
+      counts.set(y, (counts.get(y) || 0) + 1);
+    }
+    const years = [...counts.keys()].sort().reverse();
+    $("#yearList").innerHTML = years.map((y) =>
+      `<button class="year-chip ${state.years.has(y) ? "active" : ""}" data-year="${esc(y)}">${esc(y)} <span class="yc">${counts.get(y)}</span></button>`
+    ).join("");
+  }
+
+  // ---------- Active filters ----------
+  function renderActiveFilters() {
+    const chips = [];
+    for (const id of state.includeTags) {
+      const t = tagObj(id); if (!t) continue;
+      chips.push(`<span class="filter-chip tag-chip" style="--h:${hue(t.name)}">${esc(t.name)}<button data-rm-inc="${id}" title="Remove">✕</button></span>`);
+    }
+    for (const id of state.excludeTags) {
+      const t = tagObj(id); if (!t) continue;
+      chips.push(`<span class="filter-chip excluded">not ${esc(t.name)}<button data-rm-exc="${id}" title="Remove">✕</button></span>`);
+    }
+    for (const y of state.years) {
+      chips.push(`<span class="filter-chip">year ${esc(y)}<button data-rm-year="${esc(y)}" title="Remove">✕</button></span>`);
+    }
+    if (state.needsTags) chips.push(`<span class="filter-chip">Untagged<button data-rm-untagged title="Remove">✕</button></span>`);
+    if (state.search.trim()) chips.push(`<span class="filter-chip">search: ${esc(state.search.trim())}<button data-rm-search title="Remove">✕</button></span>`);
+    if (!chips.length) { $("#activeFilters").innerHTML = `<span class="muted">Tip: click a tag to filter, shift-click to exclude, or drag a card onto a tag to tag it.</span>`; return; }
+    $("#activeFilters").innerHTML = chips.join("") + (chips.length > 1 ? `<button class="link-btn" id="clearAllInline">Clear all</button>` : "");
+  }
+
+  // ---------- Grid ----------
+  function renderGrid() {
+    const list = visibleDocs();
+    state.visibleIds = list.map((d) => d.id);
+    const total = state.docs.length;
+    $("#resultMeta").innerHTML = list.length === total
+      ? `<b>${total}</b> documents`
+      : `<b>${list.length}</b> of ${total} documents`;
+    $("#untaggedCount").textContent = state.docs.filter((d) => !(d.tags || []).length).length;
+    $("#needsBtn").classList.toggle("active", state.needsTags);
+
+    if (!list.length) {
+      $("#docGrid").innerHTML = "";
+      $("#emptyState").classList.remove("hidden");
+      return;
+    }
+    $("#emptyState").classList.add("hidden");
+    $("#docGrid").innerHTML = list.map((d) => {
+      const tids = d.tags || [];
+      const shownTags = tids.slice(0, 4);
+      const more = tids.length - shownTags.length;
+      const sel = state.selected.has(d.id);
+      const yr = String(d.created || "").slice(0, 10);
+      const corr = corrName(d);
+      return `<article class="card ${sel ? "selected" : ""}" data-doc-id="${d.id}" draggable="true" tabindex="0">
+        <label class="card-check" title="Select"><input type="checkbox" data-check="${d.id}" ${sel ? "checked" : ""}></label>
+        <div class="card-thumb">
+          <img loading="lazy" decoding="async" src="/api/documents/${d.id}/thumb/" alt="" data-thumb="${d.id}">
+          ${d.page_count ? `<span class="page-badge">${d.page_count}p</span>` : ""}
+        </div>
+        <div class="card-body">
+          <h3 class="card-title">${esc(d.title || "Untitled")}</h3>
+          <div class="card-meta"><span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}</div>
+          <div class="card-tags">
+            ${shownTags.map((id) => tagChip(id)).join("")}
+            ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
+            ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}
+          </div>
+        </div>
+      </article>`;
+    }).join("");
+  }
+
+  function renderBulkBar() {
+    const n = state.selected.size;
+    const bar = $("#bulkBar");
+    if (!n) { bar.classList.add("hidden"); return; }
+    bar.classList.remove("hidden");
+    $("#bulkCount").textContent = `${n} selected`;
+  }
+
+  function renderAll() {
+    renderSidebarTags();
+    renderYears();
+    renderActiveFilters();
+    renderGrid();
+    renderBulkBar();
+    if (state.drawerOpen) syncDrawer();
+    if (state.triageOn) syncTriage();
+  }
+
+  // ---------- Drawer ----------
+  function openDoc(id) {
+    const d = state.docMap.get(id);
+    if (!d) return;
+    state.activeDocId = id;
+    state.drawerOpen = true;
+    $("#drawer").classList.remove("hidden");
+    $("#drawerBackdrop").classList.remove("hidden");
+    syncDrawer(true);
+    $("#docTagInput").value = "";
+    hideSuggest();
+  }
+
+  function closeDoc() {
+    state.drawerOpen = false;
+    state.activeDocId = null;
+    $("#drawer").classList.add("hidden");
+    $("#drawerBackdrop").classList.add("hidden");
+    $("#docPreview").src = "about:blank";
+  }
+
+  function syncDrawer(resetPreview = false) {
+    const d = state.docMap.get(state.activeDocId);
+    if (!d) { closeDoc(); return; }
+    if (resetPreview || $("#docPreview").dataset.docId !== String(d.id)) {
+      $("#docPreview").src = `/api/documents/${d.id}/preview/`;
+      $("#docPreview").dataset.docId = d.id;
+    }
+    $("#docTitle").textContent = d.title || "Untitled";
+    const meta = [];
+    if (d.created) meta.push(`<span class="meta-pill">${esc(String(d.created).slice(0, 10))}</span>`);
+    if (corrName(d)) meta.push(`<span class="meta-pill">${esc(corrName(d))}</span>`);
+    if (typeName(d)) meta.push(`<span class="meta-pill">${esc(typeName(d))}</span>`);
+    if (d.page_count) meta.push(`<span class="meta-pill">${d.page_count} page${d.page_count > 1 ? "s" : ""}</span>`);
+    $("#docMeta").innerHTML = meta.join("");
+    const base = `${location.protocol}//${location.hostname}:8000`;
+    $("#openInPaperless").href = `${base}/documents/${d.id}/details`;
+    $("#downloadDoc").href = `/api/documents/${d.id}/download/`;
+    renderDocTagChips();
+    const list = state.visibleIds;
+    const idx = list.indexOf(d.id);
+    $("#prevDocBtn").disabled = idx <= 0;
+    $("#nextDocBtn").disabled = idx < 0 || idx >= list.length - 1;
+  }
+
+  function renderDocTagChips() {
+    const d = state.docMap.get(state.activeDocId);
+    if (!d) return;
+    const tids = d.tags || [];
+    const container = $("#docTags");
+    if (!tids.length) {
+      container.innerHTML = `<span class="tag-chip none">No tags yet — add one below</span>`;
+      return;
+    }
+    const sorted = [...tids].sort((a, b) => tagName(a).localeCompare(tagName(b), undefined, { sensitivity: "base" }));
+    container.innerHTML = sorted.map((id) => {
+      const t = tagObj(id);
+      const name = t ? t.name : `#${id}`;
+      return `<span class="tag-chip" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
+    }).join("");
+  }
+
+  function stepDoc(delta) {
+    const list = state.visibleIds;
+    const idx = list.indexOf(state.activeDocId);
+    if (idx < 0) return;
+    const next = list[idx + delta];
+    if (next == null) return;
+    openDoc(next);
+  }
+
+  // --- Drawer tag input suggestions ---
+  function suggestList() {
+    const d = state.docMap.get(state.activeDocId);
+    if (!d) return [];
+    const cur = new Set(d.tags || []);
+    const q = $("#docTagInput").value.trim().toLowerCase();
+    const matches = state.tags
+      .filter((t) => !q || t.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const aa = cur.has(a.id) ? 1 : 0, bb = cur.has(b.id) ? 1 : 0;
+        if (aa !== bb) return aa - bb;
+        const ca = tagCount(a.id), cb = tagCount(b.id);
+        if (ca !== cb) return cb - ca;
+        return a.name.localeCompare(b.name);
+      });
+    const items = matches.slice(0, 12).map((t) => ({ kind: cur.has(t.id) ? "remove" : "add", tag: t }));
+    const exact = matches.find((t) => t.name.toLowerCase() === q);
+    if (q && !exact) items.unshift({ kind: "create", name: $("#docTagInput").value.trim() });
+    return items;
+  }
+
+  function renderSuggest() {
+    const items = suggestList();
+    const box = $("#docTagSuggest");
+    if (!items.length) { hideSuggest(); return; }
+    if (state.suggestIdx >= items.length) state.suggestIdx = 0;
+    box.innerHTML = items.map((it, i) => {
+      const hl = i === state.suggestIdx ? "hl" : "";
+      if (it.kind === "create") {
+        return `<div class="suggest-item create ${hl}" data-i="${i}"><span class="si-name">Create “<b>${esc(it.name)}</b>”</span><span class="si-state">new tag</span></div>`;
+      }
+      const t = it.tag;
+      return `<div class="suggest-item ${hl}" data-i="${i}" data-sug-tag="${t.id}">
+        <span class="tag-dot" style="--h:${hue(t.name)}"></span>
+        <span class="si-name">${esc(t.name)}</span>
+        <span class="si-state">${it.kind === "remove" ? "✕ remove" : "+ add"}</span>
+      </div>`;
+    }).join("");
+    box.classList.remove("hidden");
+  }
+  function hideSuggest() {
+    state.suggestIdx = 0;
+    $("#docTagSuggest").classList.add("hidden");
+  }
+
+  async function acceptSuggest(index) {
+    const items = suggestList();
+    const it = items[index];
+    if (!it) return;
+    const docId = state.activeDocId;
+    if (!docId) return;
+    $("#docTagInput").value = "";
+    hideSuggest();
+    if (it.kind === "create") {
+      try {
+        const t = await ensureTag(it.name);
+        if (t) await addTag([docId], t.id);
+        renderAll();
+      } catch (e) { toast("Could not create tag: " + e.message, "error"); }
+    } else if (it.kind === "add") {
+      await addTag([docId], it.tag.id);
+    } else {
+      await removeTag([docId], it.tag.id);
+    }
+    $("#docTagInput").focus();
+  }
+
+  // ---------- Triage ----------
+  function openTriage(startId = null) {
+    const ids = state.visibleIds.slice();
+    let idx = 0;
+    if (startId != null) {
+      const i = ids.indexOf(startId);
+      if (i >= 0) idx = i;
+      else { ids.unshift(startId); idx = 0; }
+    }
+    if (!ids.length) { toast("Nothing to triage with current filters"); return; }
+    state.triageIds = ids;
+    state.triageIdx = Math.max(0, Math.min(idx, ids.length - 1));
+    state.triageOn = true;
+    state.triageFilter = "";
+    state.triagePreviewDocId = null;
+    $("#triageTagFilter").value = "";
+    $("#triage").classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    renderTriage(true);
+  }
+
+  function closeTriage() {
+    state.triageOn = false;
+    $("#triage").classList.add("hidden");
+    $("#triagePreview").src = "about:blank";
+    state.triagePreviewDocId = null;
+    document.body.style.overflow = "";
+  }
+
+  function triageDoc() { return state.docMap.get(state.triageIds[state.triageIdx]); }
+
+  function moveTriage(delta) {
+    const next = state.triageIdx + delta;
+    if (next < 0 || next >= state.triageIds.length) return;
+    state.triageIdx = next;
+    state.triageFilter = "";
+    $("#triageTagFilter").value = "";
+    renderTriage(true);
+  }
+
+  function renderTriage(resetPreview = false) {
+    const d = triageDoc();
+    if (!d) { closeTriage(); return; }
+    $("#triageCount").textContent = `${state.triageIdx + 1} / ${state.triageIds.length}`;
+    if (resetPreview || state.triagePreviewDocId !== d.id) {
+      $("#triagePreview").src = `/api/documents/${d.id}/preview/`;
+      state.triagePreviewDocId = d.id;
+    }
+    $("#triageTitle").textContent = d.title || "Untitled";
+    const meta = [];
+    if (d.created) meta.push(`<span class="meta-pill">${esc(String(d.created).slice(0, 10))}</span>`);
+    if (corrName(d)) meta.push(`<span class="meta-pill">${esc(corrName(d))}</span>`);
+    if (typeName(d)) meta.push(`<span class="meta-pill">${esc(typeName(d))}</span>`);
+    $("#triageMeta").innerHTML = meta.join("");
+    $("#triagePrevBtn").disabled = state.triageIdx <= 0;
+    $("#triageNextBtn").disabled = state.triageIdx >= state.triageIds.length - 1;
+    renderTriageTags();
+  }
+
+  function syncTriage() {
+    if (!state.triageOn) return;
+    renderTriage(false);
+  }
+
+  function renderTriageTags() {
+    const d = triageDoc();
+    if (!d) return;
+    const cur = new Set(d.tags || []);
+    const q = state.triageFilter.trim().toLowerCase();
+    const sorted = state.tags
+      .filter((t) => !q || t.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const aa = cur.has(a.id) ? 0 : 1, bb = cur.has(b.id) ? 0 : 1;
+        if (aa !== bb) return aa - bb;
+        const ca = tagCount(a.id), cb = tagCount(b.id);
+        if (ca !== cb) return cb - ca;
+        return a.name.localeCompare(b.name);
+      });
+    $("#triageTags").innerHTML = sorted.map((t) => {
+      const on = cur.has(t.id);
+      return `<button class="toggle-chip ${on ? "on" : ""}" data-ttag="${t.id}" style="--h:${hue(t.name)}">
+        <span class="tg-dot"></span><span class="tg-name">${esc(t.name)}</span><span class="tg-check">✓</span>
+      </button>`;
+    }).join("") || `<span class="muted">No matching tag — press Enter to create it.</span>`;
+  }
+
+  // ---------- Event wiring ----------
+  function bind() {
+    // topbar
+    $("#searchInput").addEventListener("input", (e) => { state.search = e.target.value; renderActiveFilters(); renderGrid(); });
+    $("#sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; renderGrid(); });
+    $("#refreshBtn").addEventListener("click", () => loadData(true));
+    $("#themeBtn").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      const next = cur === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("pt-theme", next); } catch (_) {}
+    });
+    $("#menuBtn").addEventListener("click", () => {
+      document.body.classList.toggle("sidebar-open");
+      $("#sidebarBackdrop").classList.toggle("hidden", !document.body.classList.contains("sidebar-open"));
+    });
+    $("#sidebarBackdrop").addEventListener("click", () => {
+      document.body.classList.remove("sidebar-open");
+      $("#sidebarBackdrop").classList.add("hidden");
+    });
+    $("#needsBtn").addEventListener("click", () => { state.needsTags = !state.needsTags; renderAll(); });
+    $("#triageBtn").addEventListener("click", () => openTriage());
+
+    // tag search + create
+    $("#tagSearch").addEventListener("input", (e) => { state.tagSearch = e.target.value; renderSidebarTags(); });
+    $("#tagSearch").addEventListener("keydown", async (e) => {
+      if (e.key === "Escape") { e.target.value = ""; state.tagSearch = ""; renderSidebarTags(); }
+      if (e.key === "Enter") {
+        const name = e.target.value.trim();
+        if (!name) return;
+        const exact = state.tags.find((t) => t.name.toLowerCase() === name.toLowerCase());
+        if (exact) { e.target.value = ""; state.tagSearch = ""; renderSidebarTags(); toggleInclude(exact.id); return; }
+        try {
+          const t = await ensureTag(name);
+          if (t) { toast(`Created tag “${t.name}”`); e.target.value = ""; state.tagSearch = ""; renderAll(); }
+        } catch (err) { toast("Could not create tag: " + err.message, "error"); }
+      }
+    });
+    $("#newTagInput").addEventListener("keydown", async (e) => {
+      if (e.key !== "Enter") return;
+      const name = e.target.value.trim();
+      if (!name) return;
+      try {
+        const t = await ensureTag(name);
+        if (t) { e.target.value = ""; toast(`Tag “${t.name}” ready — drag a card onto it or add it from a document`); renderAll(); }
+      } catch (err) { toast("Could not create tag: " + err.message, "error"); }
+    });
+    $("#matchModeBtn").addEventListener("click", () => {
+      state.matchAll = !state.matchAll;
+      $("#matchModeBtn").textContent = state.matchAll ? "Match all" : "Match any";
+      renderAll();
+    });
+    $("#clearFilters").addEventListener("click", clearFilters);
+    $("#emptyClear").addEventListener("click", clearFilters);
+    $("#selectAllBtn").addEventListener("click", () => {
+      const allSelected = state.visibleIds.length > 0 && state.visibleIds.every((id) => state.selected.has(id));
+      if (allSelected) state.visibleIds.forEach((id) => state.selected.delete(id));
+      else state.visibleIds.forEach((id) => state.selected.add(id));
+      renderGrid(); renderBulkBar();
+    });
+
+    // sidebar tag list interactions (click, exclude, drag/drop)
+    const tagList = $("#tagList");
+    tagList.addEventListener("click", (e) => {
+      const exclBtn = e.target.closest("[data-excl]");
+      if (exclBtn) {
+        e.stopPropagation();
+        toggleExclude(Number(exclBtn.dataset.excl));
+        return;
+      }
+      const row = e.target.closest(".tag-row");
+      if (!row) return;
+      const id = Number(row.dataset.tagId);
+      if (e.shiftKey) toggleExclude(id);
+      else toggleInclude(id);
+      if (window.innerWidth <= 980) {
+        document.body.classList.remove("sidebar-open");
+        $("#sidebarBackdrop").classList.add("hidden");
+      }
+    });
+    let dragDepth = 0;
+    tagList.addEventListener("dragenter", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (row) { e.preventDefault(); row.classList.add("drop-hover"); }
+    });
+    tagList.addEventListener("dragover", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (row) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; row.classList.add("drop-hover"); }
+    });
+    tagList.addEventListener("dragleave", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (row) row.classList.remove("drop-hover");
+    });
+    tagList.addEventListener("drop", (e) => {
+      const row = e.target.closest(".tag-row");
+      if (!row) return;
+      e.preventDefault();
+      row.classList.remove("drop-hover");
+      const raw = e.dataTransfer.getData("text/plain");
+      let ids = [];
+      try { ids = JSON.parse(raw); } catch (_) { ids = raw ? [Number(raw)] : []; }
+      ids = ids.map(Number).filter((n) => state.docMap.has(n));
+      if (ids.length) addTag(ids, Number(row.dataset.tagId));
+    });
+
+    // years
+    $("#yearList").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-year]");
+      if (!b) return;
+      const y = b.dataset.year;
+      if (state.years.has(y)) state.years.delete(y); else state.years.add(y);
+      renderAll();
+    });
+
+    // active filter chips
+    $("#activeFilters").addEventListener("click", (e) => {
+      if (e.target.closest("#clearAllInline")) { clearFilters(); return; }
+      const inc = e.target.closest("[data-rm-inc]");
+      if (inc) { state.includeTags.delete(Number(inc.dataset.rmInc)); renderAll(); return; }
+      const exc = e.target.closest("[data-rm-exc]");
+      if (exc) { state.excludeTags.delete(Number(exc.dataset.rmExc)); renderAll(); return; }
+      const yr = e.target.closest("[data-rm-year]");
+      if (yr) { state.years.delete(yr.dataset.rmYear); renderAll(); return; }
+      if (e.target.closest("[data-rm-untagged]")) { state.needsTags = false; renderAll(); return; }
+      if (e.target.closest("[data-rm-search]")) { state.search = ""; $("#searchInput").value = ""; renderAll(); return; }
+    });
+
+    // doc grid: clicks, checkbox, tag chips, open, drag
+    const grid = $("#docGrid");
+    grid.addEventListener("click", (e) => {
+      const chip = e.target.closest(".card .tag-chip[data-tag-id]");
+      if (chip) {
+        e.stopPropagation();
+        toggleInclude(Number(chip.dataset.tagId));
+        return;
+      }
+      const chk = e.target.closest("input[data-check]");
+      if (chk) {
+        const id = Number(chk.dataset.check);
+        if (chk.checked) state.selected.add(id); else state.selected.delete(id);
+        const card = chk.closest(".card");
+        if (card) card.classList.toggle("selected", chk.checked);
+        renderBulkBar();
+        return;
+      }
+      if (e.target.closest(".card-check")) return;
+      const card = e.target.closest(".card");
+      if (card) openDoc(Number(card.dataset.docId));
+    });
+    grid.addEventListener("keydown", (e) => {
+      const card = e.target.closest(".card");
+      if (card && e.key === "Enter") openDoc(Number(card.dataset.docId));
+    });
+    grid.addEventListener("dragstart", (e) => {
+      const card = e.target.closest(".card");
+      if (!card) return;
+      const id = Number(card.dataset.docId);
+      const ids = state.selected.has(id) ? [...state.selected] : [id];
+      e.dataTransfer.setData("text/plain", JSON.stringify(ids));
+      e.dataTransfer.effectAllowed = "copy";
+      card.classList.add("dragging");
+    });
+    grid.addEventListener("dragend", (e) => {
+      const card = e.target.closest(".card");
+      if (card) card.classList.remove("dragging");
+    });
+    grid.addEventListener("error", (e) => {
+      const img = e.target;
+      if (img && img.tagName === "IMG" && img.dataset.thumb) {
+        img.remove();
+        if (img.parentElement && !img.parentElement.querySelector(".thumb-placeholder")) {
+          const span = document.createElement("span");
+          span.className = "thumb-placeholder";
+          span.textContent = "No preview";
+          img.parentElement.prepend(span);
+        }
+      }
+    }, true);
+
+    // bulk bar
+    $("#bulkClearBtn").addEventListener("click", () => { state.selected.clear(); renderGrid(); renderBulkBar(); });
+    const resolveBulkTag = async (create) => {
+      const name = $("#bulkTagInput").value.trim();
+      if (!name) { toast("Type a tag name first"); return null; }
+      let t = state.tags.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (!t && create) {
+        try { t = await ensureTag(name); } catch (err) { toast("Create failed: " + err.message, "error"); return null; }
+      }
+      if (!t) { toast(`No tag named “${name}”`, "error"); return null; }
+      return t;
+    };
+    $("#bulkAddBtn").addEventListener("click", async () => {
+      const t = await resolveBulkTag(true);
+      if (!t) return;
+      $("#bulkTagInput").value = "";
+      await addTag([...state.selected], t.id);
+    });
+    $("#bulkRemoveBtn").addEventListener("click", async () => {
+      const t = await resolveBulkTag(false);
+      if (!t) return;
+      $("#bulkTagInput").value = "";
+      await removeTag([...state.selected], t.id);
+    });
+    $("#bulkTagInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#bulkAddBtn").click(); });
+
+    // drawer
+    $("#closeDrawerBtn").addEventListener("click", closeDoc);
+    $("#drawerBackdrop").addEventListener("click", closeDoc);
+    $("#prevDocBtn").addEventListener("click", () => stepDoc(-1));
+    $("#nextDocBtn").addEventListener("click", () => stepDoc(1));
+    $("#triageFromDrawer").addEventListener("click", () => { const id = state.activeDocId; closeDoc(); openTriage(id); });
+    $("#docTags").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-remove-tag]");
+      if (!b || !state.activeDocId) return;
+      removeTag([state.activeDocId], Number(b.dataset.removeTag));
+    });
+    const docTagInput = $("#docTagInput");
+    docTagInput.addEventListener("input", () => { state.suggestIdx = 0; renderSuggest(); });
+    docTagInput.addEventListener("focus", () => renderSuggest());
+    docTagInput.addEventListener("keydown", (e) => {
+      const box = $("#docTagSuggest");
+      const open = !box.classList.contains("hidden");
+      if (e.key === "ArrowDown") { e.preventDefault(); const n = suggestList().length; if (n) { state.suggestIdx = (state.suggestIdx + 1) % n; renderSuggest(); } return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); const n = suggestList().length; if (n) { state.suggestIdx = (state.suggestIdx - 1 + n) % n; renderSuggest(); } return; }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const items = suggestList();
+        if (!items.length) return;
+        if (!open) { acceptSuggest(0); return; }
+        acceptSuggest(state.suggestIdx);
+        return;
+      }
+      if (e.key === "Escape") {
+        if (open) { e.stopPropagation(); hideSuggest(); docTagInput.blur(); }
+        return;
+      }
+    });
+    $("#docTagSuggest").addEventListener("mousedown", (e) => {
+      const it = e.target.closest(".suggest-item");
+      if (!it) return;
+      e.preventDefault();
+      acceptSuggest(Number(it.dataset.i));
+    });
+    docTagInput.addEventListener("blur", () => setTimeout(hideSuggest, 120));
+
+    // triage
+    $("#triageExitBtn").addEventListener("click", closeTriage);
+    $("#triagePrevBtn").addEventListener("click", () => moveTriage(-1));
+    $("#triageNextBtn").addEventListener("click", () => moveTriage(1));
+    $("#triageTags").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ttag]");
+      if (!b) return;
+      const d = triageDoc();
+      if (!d) return;
+      toggleTagOnDoc(d.id, Number(b.dataset.ttag));
+    });
+    const ttf = $("#triageTagFilter");
+    ttf.addEventListener("input", () => { state.triageFilter = ttf.value; renderTriageTags(); });
+    ttf.addEventListener("keydown", async (e) => {
+      if (e.key !== "Enter") return;
+      const name = ttf.value.trim();
+      if (!name) return;
+      const d = triageDoc();
+      if (!d) return;
+      const exact = state.tags.find((t) => t.name.toLowerCase() === name.toLowerCase());
+      try {
+        const t = exact || await ensureTag(name);
+        ttf.value = "";
+        state.triageFilter = "";
+        if (t) await addTag([d.id], t.id);
+        renderTriageTags();
+      } catch (err) { toast("Could not add tag: " + err.message, "error"); }
+    });
+
+    // global keyboard
+    document.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName) || "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
+      if (e.key === "Escape") {
+        if (state.triageOn) { if (typing && e.target.id === "triageTagFilter" && ttf.value) { ttf.value = ""; state.triageFilter = ""; renderTriageTags(); return; } closeTriage(); return; }
+        if (!typing && state.drawerOpen) { closeDoc(); return; }
+        if (!typing && state.selected.size) { state.selected.clear(); renderGrid(); renderBulkBar(); return; }
+        if (document.body.classList.contains("sidebar-open")) { document.body.classList.remove("sidebar-open"); $("#sidebarBackdrop").classList.add("hidden"); }
+        return;
+      }
+      if (state.triageOn) {
+        if (typing) return;
+        if (e.key === "ArrowLeft") { e.preventDefault(); moveTriage(-1); }
+        if (e.key === "ArrowRight") { e.preventDefault(); moveTriage(1); }
+        return;
+      }
+      if (state.drawerOpen) {
+        if (typing) return;
+        if (e.key === "ArrowLeft") { e.preventDefault(); stepDoc(-1); }
+        if (e.key === "ArrowRight") { e.preventDefault(); stepDoc(1); }
+        return;
+      }
+      if (!typing && e.key === "/") { e.preventDefault(); $("#searchInput").focus(); }
+    });
+    // closing mobile sidebar when resizing back to desktop
+    window.addEventListener("resize", () => {
+      if (window.innerWidth > 980 && document.body.classList.contains("sidebar-open")) {
+        document.body.classList.remove("sidebar-open");
+        $("#sidebarBackdrop").classList.add("hidden");
+      }
+    });
+  }
+
+  function toggleInclude(id) {
+    if (state.excludeTags.has(id)) state.excludeTags.delete(id);
+    if (state.includeTags.has(id)) state.includeTags.delete(id); else state.includeTags.add(id);
+    renderAll();
+  }
+  function toggleExclude(id) {
+    if (state.includeTags.has(id)) state.includeTags.delete(id);
+    if (state.excludeTags.has(id)) state.excludeTags.delete(id); else state.excludeTags.add(id);
+    renderAll();
+  }
+  function clearFilters() {
+    state.includeTags.clear();
+    state.excludeTags.clear();
+    state.years.clear();
+    state.search = "";
+    state.needsTags = false;
+    $("#searchInput").value = "";
+    renderAll();
+  }
+
+  // ---------- Init ----------
+  function init() {
+    try {
+      const saved = localStorage.getItem("pt-theme");
+      if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
+    } catch (_) {}
+    bind();
+    loadData();
+  }
+  document.addEventListener("DOMContentLoaded", init);
+})();
