@@ -32,7 +32,6 @@
     triagePreviewDocId: null,
     suggestIdx: 0,
     loading: false,
-    editMode: false,
     cardPopDocId: null,
     cardPopQuery: "",
     cardPopIdx: 0,
@@ -70,16 +69,10 @@
   function tagObj(id) { return state.tagsMap.get(id); }
   function tagName(id) { const t = state.tagsMap.get(id); return t ? t.name : ""; }
   function docTags(d) { return d.tags || []; }
-  function tagChip(id, extra = "") {
+  function cardTagChip(id, docId) {
     const t = tagObj(id);
     const name = t ? t.name : `#${id}`;
-    return `<span class="tag-chip ${extra}" data-tag-id="${id}" style="--h:${hue(name)}" title="${esc(name)}">${esc(name)}</span>`;
-  }
-
-  function editableTagChip(id, docId) {
-    const t = tagObj(id);
-    const name = t ? t.name : `#${id}`;
-    return `<span class="tag-chip editable" data-remove-doc-tag="${docId}" data-tag-id="${id}" style="--h:${hue(name)}" title="Remove “${esc(name)}” from this document">${esc(name)}<span class="chip-x">✕</span></span>`;
+    return `<span class="tag-chip" data-tag-id="${id}" style="--h:${hue(name)}" title="Filter by “${esc(name)}”">${esc(name)}<span class="chip-x" data-remove-doc-tag="${docId}" data-rm-tag-id="${id}" title="Remove “${esc(name)}” from this document">✕</span></span>`;
   }
 
   // ---------- Data loading ----------
@@ -198,6 +191,30 @@
   }
 
   // ---------- Sidebar ----------
+  function renderSelectedTags() {
+    const wrap = $("#selectedTagsWrap");
+    const chips = [];
+    for (const id of state.includeTags) {
+      const t = tagObj(id); if (!t) continue;
+      chips.push({ kind: "inc", t });
+    }
+    for (const id of state.excludeTags) {
+      const t = tagObj(id); if (!t) continue;
+      chips.push({ kind: "exc", t });
+    }
+    if (!chips.length) {
+      wrap.classList.add("hidden");
+      $("#selectedTagChips").innerHTML = "";
+      return;
+    }
+    wrap.classList.remove("hidden");
+    $("#selectedTagsCount").textContent = `${chips.length}`;
+    $("#selectedTagChips").innerHTML = chips.map(({ kind, t }) => kind === "inc"
+      ? `<span class="filter-chip tag-chip" style="--h:${hue(t.name)}">${esc(t.name)}<button data-sel-rm-inc="${t.id}" title="Remove filter">✕</button></span>`
+      : `<span class="filter-chip excluded">not ${esc(t.name)}<button data-sel-rm-exc="${t.id}" title="Remove filter">✕</button></span>`
+    ).join("");
+  }
+
   function renderSidebarTags() {
     const q = state.tagSearch.trim().toLowerCase();
     const sorted = [...state.tags].sort((a, b) => {
@@ -284,7 +301,6 @@
       const sel = state.selected.has(d.id);
       const yr = String(d.created || "").slice(0, 10);
       const corr = corrName(d);
-      const em = state.editMode;
       return `<article class="card ${sel ? "selected" : ""}" data-doc-id="${d.id}" draggable="true" tabindex="0">
         <label class="card-check" title="Select"><input type="checkbox" data-check="${d.id}" ${sel ? "checked" : ""}></label>
         <div class="card-thumb">
@@ -295,9 +311,9 @@
           <h3 class="card-title" data-title-for="${d.id}">${esc(d.title || "Untitled")}</h3>
           <div class="card-meta"><span>${esc(yr)}</span>${corr ? `<span class="sep">·</span><span>${esc(corr)}</span>` : ""}</div>
           <div class="card-tags">
-            ${shownTags.map((id) => em ? editableTagChip(id, d.id) : tagChip(id)).join("")}
+            ${shownTags.map((id) => cardTagChip(id, d.id)).join("")}
             ${more > 0 ? `<span class="tag-chip more">+${more}</span>` : ""}
-            ${!tids.length && !em ? `<span class="tag-chip none">untagged</span>` : ""}
+            ${!tids.length ? `<span class="tag-chip none">untagged</span>` : ""}
             <button class="tag-chip add-pill" data-add-tag-for="${d.id}" title="Quick add tag to this document">+</button>
           </div>
         </div>
@@ -314,6 +330,7 @@
   }
 
   function renderAll() {
+    renderSelectedTags();
     renderSidebarTags();
     renderYears();
     renderActiveFilters();
@@ -327,17 +344,7 @@
     }
   }
 
-  // ---------- Edit mode: title rename + quick add popover ----------
-  function toggleEditMode(force) {
-    state.editMode = typeof force === "boolean" ? force : !state.editMode;
-    document.body.classList.toggle("edit-mode", state.editMode);
-    $("#editModeBtn").classList.toggle("active", state.editMode);
-    try { localStorage.setItem("pt-edit", state.editMode ? "1" : "0"); } catch (_) {}
-    closeCardPop();
-    if (state.drawerOpen) renderDocTagChips();
-    renderGrid();
-  }
-
+  // ---------- Inline title rename + quick add popover ----------
   function beginTitleEdit(docId, h3) {
     const d = state.docMap.get(docId);
     if (!d) return;
@@ -527,7 +534,6 @@
     if (!d) return;
     const tids = d.tags || [];
     const container = $("#docTags");
-    const em = state.editMode;
     if (!tids.length) {
       container.innerHTML = `<span class="tag-chip none">No tags yet — add one below</span>`;
       return;
@@ -536,7 +542,7 @@
     container.innerHTML = sorted.map((id) => {
       const t = tagObj(id);
       const name = t ? t.name : `#${id}`;
-      return `<span class="tag-chip ${em ? "editable" : ""}" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
+      return `<span class="tag-chip" style="--h:${hue(name)}" data-chip-id="${id}">${esc(name)}<button class="chip-x" data-remove-tag="${id}" title="Remove tag">✕</button></span>`;
     }).join("");
   }
 
@@ -722,7 +728,6 @@
       document.body.classList.remove("sidebar-open");
       $("#sidebarBackdrop").classList.add("hidden");
     });
-    $("#editModeBtn").addEventListener("click", () => toggleEditMode());
     $("#needsBtn").addEventListener("click", () => { state.needsTags = !state.needsTags; renderAll(); });
     $("#triageBtn").addEventListener("click", () => openTriage());
 
@@ -817,6 +822,13 @@
       renderAll();
     });
 
+    $("#selectedTagChips").addEventListener("click", (e) => {
+      const inc = e.target.closest("[data-sel-rm-inc]");
+      if (inc) { state.includeTags.delete(Number(inc.dataset.selRmInc)); renderAll(); return; }
+      const exc = e.target.closest("[data-sel-rm-exc]");
+      if (exc) { state.excludeTags.delete(Number(exc.dataset.selRmExc)); renderAll(); }
+    });
+
     // active filter chips
     $("#activeFilters").addEventListener("click", (e) => {
       if (e.target.closest("#clearAllInline")) { clearFilters(); return; }
@@ -833,16 +845,16 @@
     // doc grid: clicks, checkbox, tag chips, open, drag
     const grid = $("#docGrid");
     grid.addEventListener("click", (e) => {
+      const rmX = e.target.closest(".card .chip-x[data-remove-doc-tag]");
+      if (rmX) {
+        e.stopPropagation();
+        removeTag([Number(rmX.dataset.removeDocTag)], Number(rmX.dataset.rmTagId));
+        return;
+      }
       const addBtn = e.target.closest(".card .add-pill[data-add-tag-for]");
       if (addBtn) {
         e.stopPropagation();
         openCardPop(Number(addBtn.dataset.addTagFor));
-        return;
-      }
-      const rmChip = e.target.closest(".card .tag-chip[data-remove-doc-tag]");
-      if (rmChip) {
-        e.stopPropagation();
-        removeTag([Number(rmChip.dataset.removeDocTag)], Number(rmChip.dataset.tagId));
         return;
       }
       const chip = e.target.closest(".card .tag-chip[data-tag-id]");
@@ -864,16 +876,13 @@
       const card = e.target.closest(".card");
       if (!card) return;
       const docId = Number(card.dataset.docId);
-      if (state.editMode) {
-        const titleEl = e.target.closest(".card-title");
-        if (titleEl) { e.preventDefault(); beginTitleEdit(docId, titleEl); }
-        return;
-      }
+      const titleEl = e.target.closest(".card-title");
+      if (titleEl) { e.preventDefault(); beginTitleEdit(docId, titleEl); return; }
       openDoc(docId);
     });
     grid.addEventListener("keydown", (e) => {
       const card = e.target.closest(".card");
-      if (card && e.key === "Enter" && !state.editMode) openDoc(Number(card.dataset.docId));
+      if (card && e.key === "Enter" && !e.target.closest(".card-title-input")) openDoc(Number(card.dataset.docId));
     });
     grid.addEventListener("dragstart", (e) => {
       if (e.target.closest(".card-title-input")) { e.preventDefault(); return; }
@@ -937,9 +946,7 @@
     $("#docTags").addEventListener("click", (e) => {
       if (!state.activeDocId) return;
       const b = e.target.closest("[data-remove-tag]");
-      if (b) { removeTag([state.activeDocId], Number(b.dataset.removeTag)); return; }
-      const chip = e.target.closest(".tag-chip.editable");
-      if (chip && chip.dataset.chipId) removeTag([state.activeDocId], Number(chip.dataset.chipId));
+      if (b) removeTag([state.activeDocId], Number(b.dataset.removeTag));
     });
     const docTagInput = $("#docTagInput");
     docTagInput.addEventListener("input", () => { state.suggestIdx = 0; renderSuggest(); });
@@ -1082,12 +1089,7 @@
     try {
       const saved = localStorage.getItem("pt-theme");
       if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
-      state.editMode = localStorage.getItem("pt-edit") === "1";
     } catch (_) {}
-    if (state.editMode) {
-      document.body.classList.add("edit-mode");
-      $("#editModeBtn").classList.add("active");
-    }
     bind();
     loadData();
   }

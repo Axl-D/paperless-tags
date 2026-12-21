@@ -33,9 +33,6 @@
   <button id="needsBtn" class="ghost-btn" title="Show documents with no tags">
     <span class="dot-ind"></span>Untagged <span id="untaggedCount" class="count-pill">0</span>
   </button>
-  <button id="editModeBtn" class="ghost-btn edit-toggle" title="Edit mode: click pills to remove, click titles to rename, quick-add with +">
-    <span class="switch"><span class="knob"></span></span>Edit
-  </button>
   <button id="triageBtn" class="primary-btn">
     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
     Triage
@@ -68,6 +65,10 @@
       <div class="hint-row">
         <span>Click to include</span><span>·</span><span>Shift/⊘ to exclude</span><span>·</span><span>Drop a card to tag</span>
       </div>
+    </div>
+    <div id="selectedTagsWrap" class="selected-wrap hidden">
+      <h3>Selected tags <span id="selectedTagsCount" class="muted"></span></h3>
+      <div id="selectedTagChips" class="selected-chips"></div>
     </div>
     <div id="tagList" class="tag-list"></div>
     <div class="side-section">
