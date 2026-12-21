@@ -6,7 +6,12 @@ services:
     container_name: paperless-tags
     restart: unless-stopped
     environment:
-      PAPERLESS_URL: http://paperless:8000
+      PAPERLESS_URL: ${PAPERLESS_URL:-http://paperless:8000}
+      PAPERLESS_PUBLIC_URL: ${PAPERLESS_PUBLIC_URL:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      MAX_WORKERS: ${MAX_WORKERS:-32}
+      UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-120}
       PORT: "8092"
     ports:
       - "${BIND_LAN:-192.168.1.170}:${HOST_PORT:-8092}:8092"

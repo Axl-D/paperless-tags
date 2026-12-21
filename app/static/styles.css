@@ -592,6 +592,7 @@ kbd {
 .toast-action {
   border: 0; background: transparent; color: var(--accent);
   font-size: 12.5px; font-weight: 600; padding: 2px 4px; border-radius: 5px; cursor: pointer;
+  pointer-events: auto;
 }
 .toast-action:hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
 .modal-lg { width: min(640px, 100%); }

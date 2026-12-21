@@ -15,6 +15,7 @@ Security model (self-hosting):
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import hmac
 import json
@@ -64,6 +65,21 @@ SESSION_SECRET = os.urandom(32)
 _sessions: dict[str, dict] = {}
 _sessions_lock = threading.Lock()
 
+# Bootstrap cache: full per-user datasets keyed by sha256(Paperless token).
+_lock = threading.Lock()
+_cache: dict = {}
+CACHE_MAX_AGE = 3600.0
+CACHE_MAX_ENTRIES = 64
+
+
+def _cache_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def drop_token_cache(token: str) -> None:
+    with _lock:
+        _cache.pop(_cache_key(token), None)
+
 
 def _sign(sid: str) -> str:
     return hmac.new(SESSION_SECRET, sid.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -72,11 +88,16 @@ def _sign(sid: str) -> str:
 def create_session(user: str, token: str) -> str:
     sid = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
     now = time.time()
+    expired_tokens = []
     with _sessions_lock:
-        # prune expired sessions
+        # prune expired sessions (their bootstrap cache entries go too)
         for k in [k for k, v in _sessions.items() if v["exp"] < now]:
-            _sessions.pop(k, None)
+            s = _sessions.pop(k, None)
+            if s:
+                expired_tokens.append(s["token"])
         _sessions[sid] = {"user": user, "token": token, "exp": now + SESSION_TTL}
+    for tok in expired_tokens:
+        drop_token_cache(tok)
     return sid + "." + _sign(sid)
 
 
@@ -85,14 +106,19 @@ def session_from_cookie(cookie: str):
         sid, sig = cookie.rsplit(".", 1)
         if not hmac.compare_digest(sig, _sign(sid)):
             return None
+        expired_token = None
         with _sessions_lock:
             sess = _sessions.get(sid)
             if not sess:
                 return None
             if sess["exp"] < time.time():
                 _sessions.pop(sid, None)
-                return None
-            return dict(sess, sid=sid)
+                expired_token = sess["token"]
+            else:
+                return dict(sess, sid=sid)
+        if expired_token:
+            drop_token_cache(expired_token)
+        return None
     except Exception:
         return None
 
@@ -103,7 +129,9 @@ def drop_session(cookie: str) -> None:
     except Exception:
         return
     with _sessions_lock:
-        _sessions.pop(sid, None)
+        sess = _sessions.pop(sid, None)
+    if sess:
+        drop_token_cache(sess["token"])
 
 
 def paperless_login(username: str, password: str) -> str:
@@ -236,10 +264,6 @@ def validate_read(method: str, path: str):
 
 
 # ---------- Bootstrap cache ----------
-_lock = threading.Lock()
-_cache: dict = {}
-
-
 def papi_get(path: str, token: str, params: dict | None = None):
     q = ("?" + urllib.parse.urlencode(params)) if params else ""
     req = urllib.request.Request(BASE + path + q, headers={"Authorization": f"Token {token}"})
@@ -258,6 +282,105 @@ def get_all(path: str, token: str, params: dict | None = None):
             break
         page += 1
     return out
+
+
+def iter_json_results(resp, meta: dict | None = None, chunk_size: int = STREAM_CHUNK):
+    """Yield each object of the top-level "results" array of a paginated Paperless response.
+
+    Reads the response incrementally and parses one result object at a time, dropping the
+    consumed bytes after each item. Paperless /api/trash/ does not support a ``fields``
+    projection (verified on 3.6.2), so full document serializers including OCR ``content``
+    are on the wire; this keeps them from piling up in parsed Python memory. Top-level
+    fields other than "results" (count/next/previous) are stored in ``meta``.
+    """
+    decoder = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8")()
+    buf = ""
+    eof = False
+    if meta is None:
+        meta = {}
+
+    def more() -> bool:
+        nonlocal buf, eof
+        if eof:
+            return False
+        raw = resp.read(chunk_size)
+        if not raw:
+            buf += utf8.decode(b"", final=True)
+            eof = True
+            return False
+        buf += utf8.decode(raw)
+        return True
+
+    def decode_at(i: int):
+        while True:
+            while i < len(buf) and buf[i] in " \t\r\n:":
+                i += 1
+            if i >= len(buf):
+                if not more():
+                    raise ValueError("unexpected end of JSON")
+                continue
+            try:
+                val, end = decoder.raw_decode(buf, i)
+                return val, end
+            except ValueError:
+                if not more():
+                    raise
+
+    # top-level object: read keys in order until "results"
+    i = 0
+    while True:
+        while i < len(buf) and buf[i] in " \t\r\n":
+            i += 1
+        if i < len(buf) and buf[i] == "{":
+            i += 1
+            break
+        if not more():
+            raise ValueError("unexpected response")
+    while True:
+        while i < len(buf) and buf[i] in " \t\r\n,":
+            i += 1
+        if i >= len(buf):
+            if not more():
+                raise ValueError("unexpected end of JSON")
+            continue
+        if buf[i] == "}":
+            return
+        key, i = decode_at(i)
+        buf = buf[i:]
+        i = 0
+        if key == "results":
+            break
+        val, i = decode_at(i)
+        meta[key] = val
+        buf = buf[i:]
+        i = 0
+    # "results": [ item, item, ... ]
+    while True:
+        while i < len(buf) and buf[i] in " \t\r\n:":
+            i += 1
+        if i < len(buf):
+            if buf[i] == "[":
+                i += 1
+                break
+            raise ValueError("results is not a list")
+        if not more():
+            raise ValueError("unexpected end of JSON")
+    buf = buf[i:]
+    i = 0
+    while True:
+        while i < len(buf) and buf[i] in " \t\r\n,":
+            i += 1
+        if i >= len(buf):
+            if not more():
+                return
+            continue
+        if buf[i] == "]":
+            return
+        val, i = decode_at(i)
+        yield val
+        buf = buf[i:]
+        i = 0
 
 
 def build_bootstrap(token: str):
@@ -283,17 +406,31 @@ def build_bootstrap(token: str):
     }
 
 
+def compute_etag(data: dict) -> str:
+    """ETag over the meaningful payload only, so an unchanged dataset keeps its ETag."""
+    payload = {k: v for k, v in data.items() if k != "generated_at"}
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.sha256(raw).hexdigest()[:32] + '"'
+
+
 def bootstrap(token: str, refresh: bool = False):
-    key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    key = _cache_key(token)
+    now = time.time()
     with _lock:
         entry = _cache.get(key)
-        if not refresh and entry and time.time() - entry["at"] < CACHE_TTL:
+        if not refresh and entry and now - entry["at"] < CACHE_TTL:
             return entry["data"], entry["etag"]
     data = build_bootstrap(token)
-    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    etag = '"' + hashlib.sha256(raw).hexdigest()[:32] + '"'
+    etag = compute_etag(data)
+    now = time.time()
     with _lock:
-        _cache[key] = {"at": time.time(), "data": data, "etag": etag}
+        for k in [k for k, v in _cache.items() if now - v["at"] > CACHE_MAX_AGE]:
+            _cache.pop(k, None)
+        _cache[key] = {"at": now, "data": data, "etag": etag}
+        if len(_cache) > CACHE_MAX_ENTRIES:
+            oldest = sorted(_cache.items(), key=lambda kv: kv[1]["at"])[: len(_cache) - CACHE_MAX_ENTRIES]
+            for k, _ in oldest:
+                _cache.pop(k, None)
     return data, etag
 
 
@@ -309,8 +446,18 @@ MIME = {
 }
 
 
+class FramingError(ValueError):
+    """Malformed HTTP request framing; the connection must be closed after the reply."""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30  # idle timeout on client socket ops; slow clients cannot pin a worker forever
+    _response_started = False
+
+    def handle_one_request(self):
+        self._response_started = False
+        super().handle_one_request()
 
     def log_message(self, fmt, *args):
         if len(args) > 1 and str(args[1]).startswith(("4", "5")):
@@ -323,6 +470,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         self.send_header("Content-Security-Policy", CSP)
+        self._response_started = True
         super().end_headers()
 
     def get_cookie(self, name: str):
@@ -338,6 +486,22 @@ class Handler(BaseHTTPRequestHandler):
         return (
             f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; "
             f"Max-Age={SESSION_TTL}" + ("; Secure" if secure else "")
+        )
+
+    def clear_cookie_header(self) -> str:
+        secure = (self.headers.get("X-Forwarded-Proto", "").lower() == "https") or os.environ.get("COOKIE_SECURE") == "1"
+        return f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + ("; Secure" if secure else "")
+
+    def expire_session(self):
+        """The Paperless token behind this session is no longer accepted: drop the session,
+        clear the cookie and return 401 so the frontend goes back to /login."""
+        tok = self.get_cookie(COOKIE_NAME)
+        if tok:
+            drop_session(tok)
+        return self.send_json(
+            {"error": "Paperless session expired"},
+            status=401,
+            extra_headers={"Set-Cookie": self.clear_cookie_header()},
         )
 
     def current_session(self):
@@ -386,6 +550,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -397,17 +563,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def read_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").strip()
+        if te:
+            self.close_connection = True
+            raise FramingError("Transfer-Encoding is not supported")
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(set(lengths)) > 1:
+            self.close_connection = True
+            raise FramingError("ambiguous Content-Length")
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(lengths[0]) if lengths else 0
         except ValueError:
-            raise ValueError("invalid Content-Length")
+            self.close_connection = True
+            raise FramingError("invalid Content-Length")
         if n < 0 or n > MAX_JSON_BODY:
-            raise ValueError("body too large")
+            self.close_connection = True
+            raise FramingError("body too large")
         return self.rfile.read(n) if n else b""
 
     def stream_upstream(self, r):
@@ -425,6 +603,10 @@ class Handler(BaseHTTPRequestHandler):
         url = r.geturl()
         cache = "private, max-age=600" if any(k in url for k in ("/thumb/", "/preview/", "/download/")) else "no-store"
         self.send_header("Cache-Control", cache)
+        if cache != "no-store":
+            # Cache entries are per Paperless user: the browser must key them on the
+            # session cookie so a different login in the same profile cannot reuse them.
+            self.send_header("Vary", "Cookie")
         self.end_headers()
         if self.command == "HEAD":
             return
@@ -434,6 +616,25 @@ class Handler(BaseHTTPRequestHandler):
                 break
             self.wfile.write(chunk)
 
+    def _proxy_exception(self, e):
+        """Turn a proxy failure into a response, but never write a second response after
+        headers/body bytes have already gone out on this connection."""
+        if getattr(self, "_response_started", False):
+            self.close_connection = True
+            return
+        if isinstance(e, urllib.error.HTTPError):
+            if e.code == 401:
+                return self.expire_session()
+            try:
+                data = e.read(65536)
+            except Exception:
+                data = b""
+            return self.send_bytes(data or b"{}", e.headers.get("Content-Type", "application/json"), status=e.code)
+        if isinstance(e, (BrokenPipeError, ConnectionResetError)):
+            self.close_connection = True
+            return
+        self.send_json({"error": str(e)}, status=502)
+
     def proxy_read(self, path: str):
         sess = self.current_session()
         if not sess:
@@ -442,11 +643,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
                 self.stream_upstream(r)
-        except urllib.error.HTTPError as e:
-            data = e.read(65536)
-            self.send_bytes(data or b"{}", e.headers.get("Content-Type", "application/json"), status=e.code)
         except Exception as e:  # noqa: BLE001
-            self.send_json({"error": str(e)}, status=502)
+            self._proxy_exception(e)
 
     def proxy_write(self, path: str, body: bytes):
         sess = self.current_session()
@@ -459,11 +657,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
                 self.stream_upstream(r)
-        except urllib.error.HTTPError as e:
-            data = e.read(65536)
-            self.send_bytes(data or b"{}", e.headers.get("Content-Type", "application/json"), status=e.code)
         except Exception as e:  # noqa: BLE001
-            self.send_json({"error": str(e)}, status=502)
+            self._proxy_exception(e)
 
     def handle_mutation(self, method: str):
         path = urllib.parse.urlparse(self.path).path
@@ -525,9 +720,7 @@ class Handler(BaseHTTPRequestHandler):
         tok = self.get_cookie(COOKIE_NAME)
         if tok:
             drop_session(tok)
-        secure = (self.headers.get("X-Forwarded-Proto", "").lower() == "https") or os.environ.get("COOKIE_SECURE") == "1"
-        cookie = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + ("; Secure" if secure else "")
-        return self.send_json({"ok": True}, extra_headers={"Set-Cookie": cookie})
+        return self.send_json({"ok": True}, extra_headers={"Set-Cookie": self.clear_cookie_header()})
 
     # ---------- routes ----------
     def do_GET(self):
@@ -554,6 +747,10 @@ class Handler(BaseHTTPRequestHandler):
             refresh = "refresh=1" in (parsed.query or "")
             try:
                 data, etag = bootstrap(sess["token"], refresh=refresh)
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    return self.expire_session()
+                return self.send_json({"error": f"bootstrap failed ({e.code})"}, status=502)
             except Exception as e:  # noqa: BLE001
                 return self.send_json({"error": str(e)}, status=502)
             inm = (self.headers.get("If-None-Match") or "").strip()
@@ -581,6 +778,8 @@ class Handler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=20) as r:
                     td = json.load(r)
             except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    return self.expire_session()
                 return self.send_json({"error": f"task lookup failed ({e.code})"}, status=502)
             except Exception as e:  # noqa: BLE001
                 return self.send_json({"error": str(e)}, status=502)
@@ -604,19 +803,23 @@ class Handler(BaseHTTPRequestHandler):
                         f"{BASE}/api/trash/?page_size=1000&page={page}",
                         headers={"Authorization": f"Token {sess['token']}"},
                     )
+                    pm: dict = {}
                     with urllib.request.urlopen(req, timeout=30) as r:
-                        td = json.load(r)
-                    for d in td.get("results", []):
-                        items.append({
-                            "id": d.get("id"),
-                            "title": d.get("title") or "",
-                            "created": str(d.get("created") or "")[:10],
-                            "deleted_at": str(d.get("deleted_at") or "")[:10],
-                        })
-                    if not td.get("next"):
+                        for d in iter_json_results(r, pm):
+                            if not isinstance(d, dict):
+                                continue
+                            items.append({
+                                "id": d.get("id"),
+                                "title": d.get("title") or "",
+                                "created": str(d.get("created") or "")[:10],
+                                "deleted_at": str(d.get("deleted_at") or "")[:10],
+                            })
+                    if not pm.get("next"):
                         break
                     page += 1
             except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    return self.expire_session()
                 return self.send_json({"error": f"trash lookup failed ({e.code})"}, status=502)
             except Exception as e:  # noqa: BLE001
                 return self.send_json({"error": str(e)}, status=502)
@@ -700,12 +903,20 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._sem.acquire(blocking=False):
+            body = b"service overloaded"
+            head = (
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Cache-Control: no-store\r\n"
+                "X-Content-Type-Options: nosniff\r\n"
+                "X-Frame-Options: SAMEORIGIN\r\n"
+                "Referrer-Policy: no-referrer\r\n"
+                f"Content-Security-Policy: {CSP}\r\n"
+                "Connection: close\r\n\r\n"
+            )
             try:
-                request.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: text/plain\r\nContent-Length: 16\r\n"
-                    b"Connection: close\r\n\r\nservice overloaded"
-                )
+                request.sendall(head.encode("latin-1") + body)
             except Exception:
                 pass
             self.shutdown_request(request)

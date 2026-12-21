@@ -41,6 +41,20 @@
     cardPopIdx: 0,
   };
 
+  // Loads are coalesced (queued) instead of dropped; tag/trash mutations are serialized
+  // in a FIFO chain and bump mutationEpoch so a stale in-flight bootstrap is discarded.
+  let loadPromise = null;
+  let loadQueued = null;
+  let mutationChain = Promise.resolve();
+  let pendingMutations = 0;
+  let mutationEpoch = 0;
+
+  function enqueueMutation(fn) {
+    const run = mutationChain.then(fn, fn);
+    mutationChain = run.catch(() => {});
+    return run;
+  }
+
   // ---------- API helpers ----------
   async function api(path, opts = {}) {
     const res = await fetch(path, opts);
@@ -112,58 +126,80 @@
   }
 
   // ---------- Data loading ----------
-  async function loadData(refresh = false, quiet = false, background = false) {
-    if (state.loading) return;
+  function loadData(refresh = false, quiet = false, background = false) {
+    if (state.loading) {
+      const q = loadQueued || { refresh: false, quiet: true, background: true };
+      if (refresh) q.refresh = true;
+      if (!quiet) q.quiet = false;
+      if (!background) q.background = false;
+      loadQueued = q;
+      return loadPromise;
+    }
     state.loading = true;
-    try {
-      const headers = {};
-      if (!refresh && state.etag) headers["If-None-Match"] = state.etag;
-      const res = await fetch("/api/bootstrap" + (refresh ? "?refresh=1" : ""), { headers, cache: "no-store" });
-      if (res.status === 401) {
-        location.href = "/login";
-        return;
-      }
-      if (res.status === 304) {
+    const epoch = mutationEpoch;
+    loadPromise = (async () => {
+      try {
+        const headers = {};
+        if (!refresh && state.etag) headers["If-None-Match"] = state.etag;
+        const res = await fetch("/api/bootstrap" + (refresh ? "?refresh=1" : ""), { headers, cache: "no-store" });
+        if (res.status === 401) {
+          location.href = "/login";
+          return;
+        }
+        if (res.status === 304) {
+          hideOffline();
+          state.lastSync = Date.now();
+          if (refresh && !quiet) toast("Up to date");
+          return;
+        }
+        if (!res.ok) {
+          let msg = `${res.status}`;
+          try { const t = await res.text(); msg = t.slice(0, 150) || msg; } catch (_) {}
+          throw new Error(msg);
+        }
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        if (mutationEpoch !== epoch || pendingMutations > 0) {
+          // A local tag/trash mutation happened while this snapshot was in flight:
+          // discard the stale snapshot (never clobber optimistic state) and reload
+          // now if nothing is pending, otherwise the mutation completion reloads.
+          state.etag = null;
+          if (pendingMutations === 0) loadQueued = { refresh: true, quiet: true, background: true };
+          return;
+        }
+        state.etag = res.headers.get("ETag") || null;
+        state.docs = data.documents || [];
+        state.docMap = new Map(state.docs.map((d) => [d.id, d]));
+        state.tags = (data.tags || []).map((t) => ({ ...t }));
+        state.tagsMap = new Map(state.tags.map((t) => [t.id, t]));
+        state.correspondents = new Map((data.correspondents || []).map((c) => [c.id, c.name]));
+        state.docTypes = new Map((data.document_types || []).map((c) => [c.id, c.name]));
+        state.paperlessUrl = (data.paperless_url || "").replace(/\/+$/, "") || null;
+        // prune stale ids from filters/selection
+        for (const id of [...state.includeTags]) if (!state.tagsMap.has(id)) state.includeTags.delete(id);
+        for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
+        for (const id of [...state.selected]) if (!state.docMap.has(id)) state.selected.delete(id);
         hideOffline();
         state.lastSync = Date.now();
-        if (refresh && !quiet) toast("Up to date");
-        return;
+        renderAll();
+        if (refresh && !quiet) toast(`Refreshed — ${state.docs.length} documents`);
+      } catch (e) {
+        if (String(e.message).includes("authentication")) return;
+        showOffline(e.message);
+        if (!background) toast("Could not load Paperless: " + e.message, "error");
+      } finally {
+        state.loading = false;
+        const q = loadQueued;
+        loadQueued = null;
+        if (q) loadData(q.refresh, q.quiet, q.background);
       }
-      if (!res.ok) {
-        let msg = `${res.status}`;
-        try { const t = await res.text(); msg = t.slice(0, 150) || msg; } catch (_) {}
-        throw new Error(msg);
-      }
-      const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      state.etag = res.headers.get("ETag") || null;
-      state.docs = data.documents || [];
-      state.docMap = new Map(state.docs.map((d) => [d.id, d]));
-      state.tags = (data.tags || []).map((t) => ({ ...t }));
-      state.tagsMap = new Map(state.tags.map((t) => [t.id, t]));
-      state.correspondents = new Map((data.correspondents || []).map((c) => [c.id, c.name]));
-      state.docTypes = new Map((data.document_types || []).map((c) => [c.id, c.name]));
-      state.paperlessUrl = (data.paperless_url || "").replace(/\/+$/, "") || null;
-      // prune stale ids from filters/selection
-      for (const id of [...state.includeTags]) if (!state.tagsMap.has(id)) state.includeTags.delete(id);
-      for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
-      for (const id of [...state.selected]) if (!state.docMap.has(id)) state.selected.delete(id);
-      hideOffline();
-      state.lastSync = Date.now();
-      renderAll();
-      if (refresh && !quiet) toast(`Refreshed — ${state.docs.length} documents`);
-    } catch (e) {
-      if (String(e.message).includes("authentication")) return;
-      showOffline(e.message);
-      if (!background) toast("Could not load Paperless: " + e.message, "error");
-    } finally {
-      state.loading = false;
-    }
+    })();
+    return loadPromise;
   }
 
   function canAutoRefresh() {
     if (document.visibilityState !== "visible") return false;
-    if (state.drawerOpen || state.triageOn || state.cardPopDocId != null || tagMenuId != null) return false;
+    if (state.cardPopDocId != null || tagMenuId != null) return false;
     for (const id of ["#confirmModal", "#trashPanel", "#tagDeleteModal", "#tagRenameModal"]) {
       const el = $(id);
       if (el && !el.classList.contains("hidden")) return false;
@@ -175,7 +211,7 @@
   }
 
   function maybeAutoRefresh(minAgeMs = 12000) {
-    if (state.loading) return;
+    if (state.loading || pendingMutations > 0) return;
     if (Date.now() - state.lastSync < minAgeMs) return;
     if (!canAutoRefresh()) return;
     loadData(false, true, true);
@@ -245,23 +281,33 @@
       changes.push(id);
     }
     if (!changes.length) return Promise.resolve(0);
+    // Optimistic state is applied synchronously; the network request is serialized so
+    // rapid toggles never race, and a stale bootstrap cannot overwrite the change.
+    mutationEpoch += 1;
+    pendingMutations += 1;
     renderAll();
     const t = tagObj(tagId);
     const label = t ? `“${t.name}”` : "tag";
     const method = add ? "add_tag" : "remove_tag";
-    return api("/api/documents/bulk_edit/", jsonReq("POST", {
-      documents: changes, method, parameters: { tag: tagId },
-    })).then(async (res) => {
-      const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
-      if (!st.ok) throw new Error(st.error || "Paperless task failed");
-      toast(`${add ? "Added" : "Removed"} ${label} ${add ? "to" : "from"} ${changes.length} document${changes.length > 1 ? "s" : ""}`);
-      state.etag = null;
-      return changes.length;
-    }).catch(async (e) => {
-      toast("Tag update failed: " + e.message + " — refreshing from Paperless", "error");
-      state.etag = null;
-      await loadData(true, true);
-      return 0;
+    return enqueueMutation(async () => {
+      try {
+        const res = await api("/api/documents/bulk_edit/", jsonReq("POST", {
+          documents: changes, method, parameters: { tag: tagId },
+        }));
+        const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
+        if (!st.ok) throw new Error(st.error || "Paperless task failed");
+        toast(`${add ? "Added" : "Removed"} ${label} ${add ? "to" : "from"} ${changes.length} document${changes.length > 1 ? "s" : ""}`);
+        return changes.length;
+      } catch (e) {
+        toast("Tag update failed: " + e.message + " — refreshing from Paperless", "error");
+        return 0;
+      } finally {
+        pendingMutations -= 1;
+        mutationEpoch += 1;
+        state.etag = null;
+        // Reconcile with an authoritative bootstrap once the mutation queue is empty.
+        if (pendingMutations === 0) loadData(true, true, true);
+      }
     });
   }
 
@@ -660,6 +706,8 @@
     const ids = pendingTrashIds.slice();
     closeTrashModal();
     if (!ids.length) return;
+    mutationEpoch += 1;
+    pendingMutations += 1;
     for (const id of ids) {
       state.docMap.delete(id);
       state.selected.delete(id);
@@ -680,18 +728,20 @@
       toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`, "", {
         label: "Undo", fn: () => restoreTrash(ids),
       });
-      state.etag = null;
-      loadData(true, true, true);
     } catch (e) {
       toast("Trash failed: " + e.message + " — refreshing from Paperless", "error");
+    } finally {
+      pendingMutations -= 1;
+      mutationEpoch += 1;
       state.etag = null;
-      await loadData(true, true);
+      if (pendingMutations === 0) loadData(true, true, true);
     }
   }
 
   async function restoreTrash(ids) {
     ids = ids.map(Number).filter((n) => Number.isInteger(n) && n > 0);
     if (!ids.length) return;
+    mutationEpoch += 1;
     try {
       await api("/api/trash/", jsonReq("POST", { action: "restore", documents: ids }));
       toast(`Restored ${ids.length} document${ids.length > 1 ? "s" : ""} from trash`);
