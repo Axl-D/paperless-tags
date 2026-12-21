@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "recipe": {
+    "name": "paperless-tags",
+    "kind": "python",
+    "bootstrap": [],
+    "build": [],
+    "test": [
+      "python3 -m unittest discover -s tests -v"
+    ],
+    "start": null,
+    "port": null,
+    "readinessPath": null,
+    "evidence": [
+      "Stdlib unittest suite with a mock Paperless upstream (no live data)"
+    ]
+  }
+}

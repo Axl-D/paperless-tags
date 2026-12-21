@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Stdlib regression tests for paperless-tags (mock Paperless upstream, no live data)."""
+import http.client
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "app"))
+import server  # noqa: E402
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def mock_handler(state):
+    class Mock(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def _send(self, obj, status=200):
+            body = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path == "/api/token/":
+                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if data.get("username") == "u" and data.get("password") == "p":
+                    return self._send({"token": "tok123"})
+                return self._send({"detail": "bad"}, status=400)
+            return self._send({"detail": "no"}, status=404)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if state["auth_fail"] and path.startswith("/api/"):
+                return self._send({"detail": "Invalid token."}, status=401)
+            if path == "/api/tags/":
+                return self._send({"count": 1, "next": None, "previous": None,
+                                   "results": [{"id": 5, "name": "invoice", "color": None, "document_count": 1}]})
+            if path in ("/api/correspondents/", "/api/document_types/"):
+                return self._send({"count": 0, "next": None, "previous": None, "results": []})
+            if path == "/api/documents/":
+                return self._send({"count": 1, "next": None, "previous": None, "results": [
+                    {"id": 1, "title": "Doc 1", "created": "2026-01-02", "added": "2026-01-02", "tags": [5],
+                     "correspondent": None, "document_type": None, "page_count": 1, "original_file_name": "d.pdf"}]})
+            if path == "/api/trash/":
+                if state["abort_stream"]:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b'{"count":1,"next":null,"previous":null,"results":[{"id":1')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                return self._send({"count": 2, "next": None, "previous": None, "results": [
+                    {"id": 11, "title": "Trashed A", "created": "2025-05-01T10:00:00+02:00",
+                     "deleted_at": "2026-12-01T10:00:00+02:00", "content": "x" * 5000, "tags": [1, 2, 3]},
+                    {"id": 12, "title": "Trashed B", "created": "2025-06-01T10:00:00+02:00",
+                     "deleted_at": "2026-12-02T10:00:00+02:00", "content": "y" * 5000}]})
+            if path == "/api/documents/1/thumb/":
+                if state["abort_stream"]:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b"0123456789")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                body = b"\x89PNG" + b"0" * 20
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return
+            return self._send({"detail": "nope"}, status=404)
+
+    return Mock
+
+
+def wait_port(port, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def start_app(port, mock_port, max_workers=4):
+    env = dict(os.environ, PORT=str(port), PAPERLESS_URL=f"http://127.0.0.1:{mock_port}",
+               MAX_WORKERS=str(max_workers), UPSTREAM_TIMEOUT="10")
+    p = subprocess.Popen([sys.executable, "app/server.py"], cwd=ROOT, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not wait_port(port):
+        p.terminate()
+        raise RuntimeError("app did not start")
+    try:
+        p.wait(0.01)
+    except Exception:
+        pass
+    return p
+
+
+def raw_request(port, data, timeout=5):
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    s.sendall(data)
+    chunks = []
+    try:
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+    except socket.timeout:
+        pass
+    s.close()
+    return b"".join(chunks)
+
+
+class UnitTests(unittest.TestCase):
+    def test_iter_json_results_chunked(self):
+        items = [
+            {"id": 1, "title": 'a ] { "quote" } ,', "content": "x" * 500, "deleted_at": "d1"},
+            {"id": 2, "title": "café — 日本語", "content": "y" * 300, "deleted_at": "d2"},
+        ]
+        raw = json.dumps({"count": 2, "next": None, "previous": None, "results": items},
+                         ensure_ascii=False).encode("utf-8")
+
+        class Resp:
+            def __init__(self, b):
+                self.b, self.pos = b, 0
+
+            def read(self, n):
+                out = self.b[self.pos:self.pos + n]
+                self.pos += n
+                return out
+
+        for chunk in (1, 2, 7, 13, 64, 1024, 9999):
+            meta = {}
+            self.assertEqual(list(server.iter_json_results(Resp(raw), meta, chunk_size=chunk)), items)
+            self.assertEqual(meta, {"count": 2, "next": None, "previous": None})
+        with self.assertRaises(ValueError):
+            list(server.iter_json_results(io.BytesIO(raw[:len(raw) // 2])))
+
+    def test_etag_ignores_generated_at(self):
+        a = {"generated_at": 1.0, "x": 1}
+        b = {"generated_at": 2.0, "x": 1}
+        c = {"generated_at": 2.0, "x": 2}
+        self.assertEqual(server.compute_etag(a), server.compute_etag(b))
+        self.assertNotEqual(server.compute_etag(a), server.compute_etag(c))
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {"auth_fail": False, "abort_stream": False}
+        self.mock_port = free_port()
+        self.mock = ThreadingHTTPServer(("127.0.0.1", self.mock_port), mock_handler(self.state))
+        threading.Thread(target=self.mock.serve_forever, daemon=True).start()
+        self.port = free_port()
+        self.app = start_app(self.port, self.mock_port)
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.cookie = self.login()
+
+    def tearDown(self):
+        self.app.terminate()
+        self.app.wait(timeout=5)
+        self.mock.shutdown()
+        self.mock.server_close()
+
+    def login(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", "/auth/login", json.dumps({"username": "u", "password": "p"}),
+                     {"Content-Type": "application/json", "Origin": self.origin})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 200)
+        return (r.getheader("Set-Cookie") or "").split(";")[0]
+
+    def get(self, path, cookie=None, extra=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Cookie": cookie or self.cookie}
+        headers.update(extra or {})
+        conn.request("GET", path, headers=headers)
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return r, data
+
+    def test_bootstrap_etag_304(self):
+        r, _ = self.get("/api/bootstrap")
+        self.assertEqual(r.status, 200)
+        etag = r.getheader("ETag")
+        r, _ = self.get("/api/bootstrap?refresh=1")
+        self.assertEqual(r.getheader("ETag"), etag)
+        r, _ = self.get("/api/bootstrap", extra={"If-None-Match": etag})
+        self.assertEqual(r.status, 304)
+
+    def test_asset_cache_headers(self):
+        r, data = self.get("/api/documents/1/thumb/")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(data, b"\x89PNG" + b"0" * 20)
+        self.assertIn("Cookie", r.getheader("Vary") or "")
+        self.assertIn("private", r.getheader("Cache-Control") or "")
+
+    def test_trash_list_projection(self):
+        r, data = self.get("/api/trash-list")
+        self.assertEqual(r.status, 200)
+        d = json.loads(data)
+        self.assertEqual(d["count"], 2)
+        self.assertEqual(set(d["results"][0]), {"id", "title", "created", "deleted_at"})
+        self.assertNotIn("content", data.decode())
+
+    def test_upstream_401_expires_session(self):
+        self.state["auth_fail"] = True
+        r, _ = self.get("/api/bootstrap?refresh=1")
+        self.assertEqual(r.status, 401)
+        self.assertIn("Max-Age=0", r.getheader("Set-Cookie") or "")
+        r, data = self.get("/api/bootstrap")
+        self.assertEqual(r.status, 401)
+        self.assertIn("authentication required", json.loads(data).get("error", ""))
+
+    def test_framing_errors_close_connection(self):
+        base = (f"POST /auth/login HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: {self.origin}\r\n"
+                "Content-Type: application/json\r\n")
+        chunked = base + "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        resp = raw_request(self.port, chunked.encode())
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:80])
+        self.assertIn(b"Connection: close", resp)
+        dup = (base + "Content-Length: 11\r\nContent-Length: 12\r\n\r\n"
+               '{"username":"u","password":"p"}').encode()
+        resp = raw_request(self.port, dup)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:80])
+
+    def test_midstream_abort_single_response(self):
+        self.state["abort_stream"] = True
+        resp = raw_request(self.port, (
+            f"GET /api/documents/1/thumb/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"Cookie: {self.cookie}\r\n\r\n").encode())
+        self.assertEqual(resp.count(b"HTTP/1.1 "), 1)
+        self.assertNotIn(b'"error"', resp)
+
+    def test_bounded_pool_503(self):
+        port = free_port()
+        app2 = start_app(port, self.mock_port, max_workers=1)
+        try:
+            time.sleep(0.5)
+            slow = socket.create_connection(("127.0.0.1", port), timeout=5)
+            slow.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            time.sleep(0.5)
+            resp = raw_request(port, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            slow.close()
+            self.assertTrue(resp.startswith(b"HTTP/1.1 503"), resp[:80])
+            head, _, rest = resp.partition(b"\r\n\r\n")
+            self.assertIn(b"Content-Length: 18", head)
+            self.assertIn(b"Content-Security-Policy:", head)
+            self.assertEqual(rest, b"service overloaded")
+        finally:
+            app2.terminate()
+            app2.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()
