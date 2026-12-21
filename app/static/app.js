@@ -32,6 +32,7 @@
     triagePreviewDocId: null,
     suggestIdx: 0,
     loading: false,
+    paperlessUrl: null,
     cardPopDocId: null,
     cardPopQuery: "",
     cardPopIdx: 0,
@@ -88,6 +89,7 @@
       state.tagsMap = new Map(state.tags.map((t) => [t.id, t]));
       state.correspondents = new Map((data.correspondents || []).map((c) => [c.id, c.name]));
       state.docTypes = new Map((data.document_types || []).map((c) => [c.id, c.name]));
+      state.paperlessUrl = (data.paperless_url || "").replace(/\/+$/, "") || null;
       // prune stale ids from filters/selection
       for (const id of [...state.includeTags]) if (!state.tagsMap.has(id)) state.includeTags.delete(id);
       for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
@@ -721,7 +723,7 @@
     if (typeName(d)) meta.push(`<span class="meta-pill">${esc(typeName(d))}</span>`);
     if (d.page_count) meta.push(`<span class="meta-pill">${d.page_count} page${d.page_count > 1 ? "s" : ""}</span>`);
     $("#docMeta").innerHTML = meta.join("");
-    const base = `${location.protocol}//${location.hostname}:8000`;
+    const base = state.paperlessUrl || `${location.protocol}//${location.hostname}:8000`;
     $("#openInPaperless").href = `${base}/documents/${d.id}/details`;
     $("#downloadDoc").href = `/api/documents/${d.id}/download/`;
     renderDocTagChips();
