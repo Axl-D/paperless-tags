@@ -104,3 +104,13 @@ python3 -m unittest discover -s tests -v
 - PWA installation and the service worker require a secure context (HTTPS or localhost).
 - No CI workflow yet, no published container image.
 - Planned: tag merge/colors hierarchy, deep-linked filter/drawer state, triage presets, accessibility focus traps, editable metadata in triage.
+
+## Deployment notes
+
+- The image runs as an unprivileged user (uid 10001) on a read-only root filesystem; the Compose file drops all capabilities and sets `no-new-privileges`, and the base image is pinned by digest.
+- When self-hosting behind HTTPS, set `COOKIE_SECURE=1` (or send `X-Forwarded-Proto: https`) and restrict access at the network or reverse-proxy layer as you prefer.
+- The PWA service worker only caches the app shell and static assets; authenticated API responses are never cached.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

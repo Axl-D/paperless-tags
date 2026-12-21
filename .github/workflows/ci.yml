@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run stdlib regression suite
+        run: python3 -m unittest discover -s tests -v
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile app/server.py
+          node --check app/static/app.js
+          node --check app/static/login.js
+          node --check app/static/sw.js
