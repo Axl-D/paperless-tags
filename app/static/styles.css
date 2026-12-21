@@ -357,8 +357,11 @@ kbd {
   transition: opacity .12s, color .12s, background .12s, box-shadow .12s;
 }
 .card .tag-chip .chip-x:hover {
-  opacity: 1; color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 75%, transparent);
+  opacity: 1; color: var(--danger);
+}
+.card .tag-chip:has(.chip-x:hover) {
+  border-color: color-mix(in srgb, var(--danger) 72%, transparent);
+  background: color-mix(in srgb, var(--danger) 17%, transparent);
 }
 .tag-chip.add-pill {
   border: 1px dashed var(--muted-2); background: transparent; color: var(--muted);
