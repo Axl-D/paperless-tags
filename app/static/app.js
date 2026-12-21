@@ -76,7 +76,7 @@
   }
 
   // ---------- Data loading ----------
-  async function loadData(refresh = false) {
+  async function loadData(refresh = false, quiet = false) {
     if (state.loading) return;
     state.loading = true;
     try {
@@ -93,7 +93,7 @@
       for (const id of [...state.excludeTags]) if (!state.tagsMap.has(id)) state.excludeTags.delete(id);
       for (const id of [...state.selected]) if (!state.docMap.has(id)) state.selected.delete(id);
       renderAll();
-      if (refresh) toast(`Refreshed — ${state.docs.length} documents`);
+      if (refresh && !quiet) toast(`Refreshed — ${state.docs.length} documents`);
     } catch (e) {
       toast("Could not load Paperless: " + e.message, "error");
     } finally {
@@ -416,6 +416,56 @@
   }
 
   function cardPopCard() { return state.cardPopDocId != null ? state.docMap.get(state.cardPopDocId) : null; }
+
+  // ---------- Move to trash (with typed confirmation modal) ----------
+  let pendingTrashIds = [];
+
+  function openTrashModal(ids) {
+    ids = ids.filter((id) => state.docMap.has(id));
+    if (!ids.length) return;
+    pendingTrashIds = ids;
+    $("#confirmText").textContent = ids.length === 1
+      ? "This document will be moved to the Paperless trash."
+      : `These ${ids.length} documents will be moved to the Paperless trash.`;
+    const titles = ids.slice(0, 8).map((id) => state.docMap.get(id).title || "Untitled");
+    $("#confirmList").innerHTML = titles.map((t) => `<li>${esc(t)}</li>`).join("") +
+      (ids.length > 8 ? `<li class="more">… and ${ids.length - 8} more</li>` : "");
+    $("#confirmInput").value = "";
+    $("#confirmOkBtn").disabled = true;
+    $("#confirmModal").classList.remove("hidden");
+    setTimeout(() => $("#confirmInput").focus(), 30);
+  }
+
+  function closeTrashModal() {
+    pendingTrashIds = [];
+    $("#confirmModal").classList.add("hidden");
+  }
+
+  async function confirmTrash() {
+    const ids = pendingTrashIds.slice();
+    closeTrashModal();
+    if (!ids.length) return;
+    for (const id of ids) {
+      state.docMap.delete(id);
+      state.selected.delete(id);
+    }
+    state.docs = state.docs.filter((d) => !ids.includes(d.id));
+    if (ids.includes(state.activeDocId)) closeDoc();
+    if (state.triageOn) {
+      state.triageIds = state.triageIds.filter((id) => !ids.includes(id));
+      if (!state.triageIds.length) closeTriage();
+      else { state.triageIdx = Math.min(state.triageIdx, state.triageIds.length - 1); renderTriage(true); }
+    }
+    renderAll();
+    try {
+      await api("/api/documents/bulk_edit/", jsonReq("POST", { documents: ids, method: "delete", parameters: {} }));
+      toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`);
+      setTimeout(() => loadData(true, true), 1600);
+    } catch (e) {
+      toast("Trash failed: " + e.message, "error");
+      setTimeout(() => loadData(true, true), 200);
+    }
+  }
 
   function cardPopOptions() {
     const d = cardPopCard();
@@ -1037,6 +1087,21 @@
 
     // bulk bar
     $("#bulkClearBtn").addEventListener("click", () => { state.selected.clear(); renderGrid(); renderBulkBar(); });
+    $("#bulkDeleteBtn").addEventListener("click", () => openTrashModal([...state.selected]));
+    $("#trashDocBtn").addEventListener("click", () => { if (state.activeDocId != null) openTrashModal([state.activeDocId]); });
+    $("#confirmCancelBtn").addEventListener("click", closeTrashModal);
+    $("#confirmModal").addEventListener("mousedown", (e) => { if (e.target === $("#confirmModal")) closeTrashModal(); });
+    $("#confirmInput").addEventListener("input", (e) => {
+      $("#confirmOkBtn").disabled = e.target.value.trim().toUpperCase() !== "DELETE";
+    });
+    $("#confirmInput").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); closeTrashModal(); return; }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (!$("#confirmOkBtn").disabled) confirmTrash();
+      }
+    });
+    $("#confirmOkBtn").addEventListener("click", confirmTrash);
     const resolveBulkTag = async (create) => {
       const name = $("#bulkTagInput").value.trim();
       if (!name) { toast("Type a tag name first"); return null; }
@@ -1159,6 +1224,7 @@
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
       if (e.key === "Escape") {
+        if (!$("#confirmModal").classList.contains("hidden")) { closeTrashModal(); return; }
         if (state.cardPopDocId != null && !state.triageOn) { closeCardPop(); return; }
         if (state.triageOn) { if (typing && e.target.id === "triageTagFilter" && ttf.value) { ttf.value = ""; state.triageFilter = ""; renderTriageTags(); return; } closeTriage(); return; }
         if (!typing && state.drawerOpen) { closeDoc(); return; }

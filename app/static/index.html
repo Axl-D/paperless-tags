@@ -110,6 +110,9 @@
     <button id="bulkAddBtn" class="primary-btn small">Add tag</button>
     <button id="bulkRemoveBtn" class="ghost-btn small">Remove tag</button>
   </div>
+  <button id="bulkDeleteBtn" class="icon-btn danger-hover" title="Move selected documents to Paperless trash" aria-label="Move selected documents to trash">
+    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+  </button>
   <button id="bulkClearBtn" class="icon-btn" title="Clear selection">✕</button>
 </div>
 
@@ -124,6 +127,10 @@
       <a id="openInPaperless" class="ghost-btn small" target="_blank" rel="noopener">Open ↗</a>
       <a id="downloadDoc" class="ghost-btn small" target="_blank" rel="noopener">Download</a>
       <button id="triageFromDrawer" class="ghost-btn small">Triage</button>
+      <button id="trashDocBtn" class="ghost-btn small danger-hover" title="Move document to Paperless trash">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+        Trash
+      </button>
       <button id="closeDrawerBtn" class="icon-btn" title="Close (Esc)">✕</button>
     </div>
   </div>
@@ -187,6 +194,24 @@
 <div id="cardTagPopover" class="card-tag-pop hidden">
   <input id="cardTagPopInput" placeholder="Filter or create a tag…" autocomplete="off" spellcheck="false">
   <div id="cardTagPopList" class="suggest"></div>
+</div>
+
+<div id="confirmModal" class="modal-backdrop hidden" role="presentation">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-icon">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+    </div>
+    <h3 id="confirmTitle">Move to Paperless trash?</h3>
+    <p id="confirmText" class="modal-text"></p>
+    <ul id="confirmList" class="confirm-list"></ul>
+    <p class="modal-note">Documents go to the Paperless recycling bin. You can restore them from Paperless → Trash until it is emptied.</p>
+    <label class="confirm-type-label" for="confirmInput">Type <b>DELETE</b> to confirm</label>
+    <input id="confirmInput" class="confirm-input" autocomplete="off" spellcheck="false" placeholder="DELETE">
+    <div class="modal-actions">
+      <button id="confirmCancelBtn" class="ghost-btn">Cancel</button>
+      <button id="confirmOkBtn" class="danger-btn" disabled>Move to trash</button>
+    </div>
+  </div>
 </div>
 
 <div id="toasts" class="toasts"></div>
