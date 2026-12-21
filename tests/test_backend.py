@@ -47,6 +47,8 @@ def mock_handler(state):
                 if data.get("username") == "u" and data.get("password") == "p":
                     return self._send({"token": "tok123"})
                 return self._send({"detail": "bad"}, status=400)
+            if state["auth_fail"] and self.path.startswith("/api/"):
+                return self._send({"detail": "Invalid token."}, status=401)
             return self._send({"detail": "no"}, status=404)
 
         def do_GET(self):
@@ -166,6 +168,15 @@ class UnitTests(unittest.TestCase):
             self.assertEqual(meta, {"count": 2, "next": None, "previous": None})
         with self.assertRaises(ValueError):
             list(server.iter_json_results(io.BytesIO(raw[:len(raw) // 2])))
+        # truncated after items/comma must raise, not return a partial list
+        full = json.dumps({"count": 2, "next": None, "previous": None, "results": items}).encode()
+        for cut in (full.index(b"[") + 1, full.index(b'{"id": 2'), full.rindex(b"]")):
+            with self.assertRaises(ValueError):
+                list(server.iter_json_results(io.BytesIO(full[:cut])))
+        # malformed/oversized stream aborts on the configured item budget
+        big = b'{"count":1,"results":[{"id":1,"content":"' + b"x" * 50000 + b'"}'
+        with self.assertRaises(ValueError):
+            list(server.iter_json_results(io.BytesIO(big), max_item_bytes=4096, chunk_size=512))
 
     def test_etag_ignores_generated_at(self):
         a = {"generated_at": 1.0, "x": 1}
@@ -173,6 +184,31 @@ class UnitTests(unittest.TestCase):
         c = {"generated_at": 2.0, "x": 2}
         self.assertEqual(server.compute_etag(a), server.compute_etag(b))
         self.assertNotEqual(server.compute_etag(a), server.compute_etag(c))
+
+    def test_cache_purge_race(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+        orig = server.build_bootstrap
+
+        def fake(token):
+            started.set()
+            release.wait(2)
+            return {"generated_at": 0, "tags": [], "correspondents": [], "document_types": [], "documents": []}
+
+        server.build_bootstrap = fake
+        key = server._cache_key("racetok")
+        try:
+            t = threading.Thread(target=server.bootstrap, args=("racetok", True))
+            t.start()
+            self.assertTrue(started.wait(2))
+            server.drop_token_cache("racetok")
+            release.set()
+            t.join(2)
+            self.assertNotIn(key, server._cache)
+        finally:
+            server.build_bootstrap = orig
+            server._cache.pop(key, None)
+            server._cache_gen.pop(key, None)
 
 
 class AppTests(unittest.TestCase):
@@ -264,6 +300,66 @@ class AppTests(unittest.TestCase):
             f"Cookie: {self.cookie}\r\n\r\n").encode())
         self.assertEqual(resp.count(b"HTTP/1.1 "), 1)
         self.assertNotIn(b'"error"', resp)
+
+    def test_expect_100_and_upstream_401(self):
+        self.state["auth_fail"] = True
+        body = json.dumps({"documents": [1], "method": "delete", "parameters": {}}).encode()
+        head = (f"POST /api/documents/bulk_edit/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Origin: {self.origin}\r\nCookie: {self.cookie}\r\nContent-Type: application/json\r\n"
+                f"Expect: 100-continue\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(head)
+        time.sleep(0.3)
+        first = s.recv(65536)
+        self.assertIn(b"100 Continue", first)
+        s.sendall(body)
+        rest = b""
+        try:
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                rest += b
+        except socket.timeout:
+            pass
+        s.close()
+        data = first + rest
+        self.assertEqual(data.count(b"HTTP/1.1 "), 2)  # 100 Continue + one final 401
+        self.assertIn(b"HTTP/1.1 401", data)
+        self.assertIn(b"Max-Age=0", data)
+        r, _ = self.get("/api/bootstrap")
+        self.assertEqual(r.status, 401)
+
+    def test_duplicate_empty_transfer_encoding_rejected(self):
+        body = b'{"username":"u","password":"p"}'
+        raw = (f"POST /auth/login HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: {self.origin}\r\n"
+               "Content-Type: application/json\r\nTransfer-Encoding:\r\nTransfer-Encoding: chunked\r\n"
+               f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+        resp = raw_request(self.port, raw)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:120])
+        self.assertIn(b"Connection: close", resp)
+
+    def test_chunked_get_rejected(self):
+        raw = ("GET /healthz HTTP/1.1\r\nHost: x\r\n"
+               "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n").encode()
+        resp = raw_request(self.port, raw)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:120])
+        self.assertEqual(resp.count(b"HTTP/1.1 "), 1)
+
+    def test_unauthenticated_body_closes_connection(self):
+        body = b"{}"
+        raw = (f"POST /api/documents/bulk_edit/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+               f"Origin: {self.origin}\r\nContent-Type: application/json\r\n"
+               f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+        resp = raw_request(self.port, raw)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 401"), resp[:120])
+        self.assertIn(b"Connection: close", resp)
+
+    def test_trash_list_truncated_is_502(self):
+        self.state["abort_stream"] = True
+        r, data = self.get("/api/trash-list")
+        self.assertEqual(r.status, 502, data[:200])
+        self.assertNotIn(b"Trashed", data)
 
     def test_bounded_pool_503(self):
         port = free_port()

@@ -41,6 +41,8 @@ COOKIE_NAME = "pt_session"
 SESSION_TTL = 30 * 24 * 3600
 LOGIN_WINDOW = 300
 LOGIN_MAX_FAILS = 15
+MAX_TRASH_ITEMS = 20000
+MAX_TRASH_PAGES = 100
 
 
 BASE = os.environ.get("PAPERLESS_URL", "http://paperless:8000").rstrip("/")
@@ -68,6 +70,7 @@ _sessions_lock = threading.Lock()
 # Bootstrap cache: full per-user datasets keyed by sha256(Paperless token).
 _lock = threading.Lock()
 _cache: dict = {}
+_cache_gen: dict = {}  # token key -> (purge generation, timestamp)
 CACHE_MAX_AGE = 3600.0
 CACHE_MAX_ENTRIES = 64
 
@@ -77,8 +80,11 @@ def _cache_key(token: str) -> str:
 
 
 def drop_token_cache(token: str) -> None:
+    key = _cache_key(token)
     with _lock:
-        _cache.pop(_cache_key(token), None)
+        prev = _cache_gen.get(key)
+        _cache_gen[key] = ((prev[0] if prev else 0) + 1, time.time())
+        _cache.pop(key, None)
 
 
 def _sign(sid: str) -> str:
@@ -284,7 +290,8 @@ def get_all(path: str, token: str, params: dict | None = None):
     return out
 
 
-def iter_json_results(resp, meta: dict | None = None, chunk_size: int = STREAM_CHUNK):
+def iter_json_results(resp, meta: dict | None = None, chunk_size: int = STREAM_CHUNK,
+                      max_item_bytes: int = 4 * 1024 * 1024):
     """Yield each object of the top-level "results" array of a paginated Paperless response.
 
     Reads the response incrementally and parses one result object at a time, dropping the
@@ -320,10 +327,14 @@ def iter_json_results(resp, meta: dict | None = None, chunk_size: int = STREAM_C
                 if not more():
                     raise ValueError("unexpected end of JSON")
                 continue
+            if len(buf) - i > max_item_bytes:
+                raise ValueError("JSON item too large")
             try:
                 val, end = decoder.raw_decode(buf, i)
                 return val, end
             except ValueError:
+                if len(buf) - i > max_item_bytes:
+                    raise ValueError("JSON item too large")
                 if not more():
                     raise
 
@@ -373,7 +384,7 @@ def iter_json_results(resp, meta: dict | None = None, chunk_size: int = STREAM_C
             i += 1
         if i >= len(buf):
             if not more():
-                return
+                raise ValueError("unexpected end of JSON")
             continue
         if buf[i] == "]":
             return
@@ -420,17 +431,23 @@ def bootstrap(token: str, refresh: bool = False):
         entry = _cache.get(key)
         if not refresh and entry and now - entry["at"] < CACHE_TTL:
             return entry["data"], entry["etag"]
+        gen = _cache_gen.get(key, (0, 0))[0]
     data = build_bootstrap(token)
     etag = compute_etag(data)
     now = time.time()
     with _lock:
         for k in [k for k, v in _cache.items() if now - v["at"] > CACHE_MAX_AGE]:
             _cache.pop(k, None)
-        _cache[key] = {"at": now, "data": data, "etag": etag}
-        if len(_cache) > CACHE_MAX_ENTRIES:
-            oldest = sorted(_cache.items(), key=lambda kv: kv[1]["at"])[: len(_cache) - CACHE_MAX_ENTRIES]
-            for k, _ in oldest:
-                _cache.pop(k, None)
+        for k in [k for k, v in _cache_gen.items() if now - v[1] > CACHE_MAX_AGE]:
+            _cache_gen.pop(k, None)
+        # If the token was logged out / expired while this build was in flight, drop the
+        # result instead of re-populating the cache behind the purge.
+        if _cache_gen.get(key, (0, 0))[0] == gen:
+            _cache[key] = {"at": now, "data": data, "etag": etag}
+            if len(_cache) > CACHE_MAX_ENTRIES:
+                oldest = sorted(_cache.items(), key=lambda kv: kv[1]["at"])[: len(_cache) - CACHE_MAX_ENTRIES]
+                for k, _ in oldest:
+                    _cache.pop(k, None)
     return data, etag
 
 
@@ -446,22 +463,70 @@ MIME = {
 }
 
 
-class FramingError(ValueError):
-    """Malformed HTTP request framing; the connection must be closed after the reply."""
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30  # idle timeout on client socket ops; slow clients cannot pin a worker forever
     _response_started = False
+    _body_length = 0
+    _body_pending = False
 
     def handle_one_request(self):
         self._response_started = False
+        self._body_length = 0
+        self._body_pending = False
         super().handle_one_request()
+
+    def _framing_error(self):
+        """Validate request framing for every method/route before any handler runs."""
+        if self.headers.get_all("Transfer-Encoding"):
+            return "Transfer-Encoding is not supported"
+        lengths = self.headers.get_all("Content-Length") or []
+        vals = [str(x).strip() for x in lengths]
+        if len(set(vals)) > 1:
+            return "ambiguous Content-Length"
+        try:
+            n = int(vals[0]) if vals else 0
+        except ValueError:
+            return "invalid Content-Length"
+        if n < 0:
+            return "invalid Content-Length"
+        if n > MAX_JSON_BODY:
+            return "body too large"
+        self._body_length = n
+        self._body_pending = n > 0
+        return None
+
+    def handle_expect_100(self):
+        err = self._framing_error()
+        if err:
+            self.close_connection = True
+            self.send_json({"error": err}, status=400)
+            return False
+        return super().handle_expect_100()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        err = self._framing_error()
+        if err:
+            self.close_connection = True
+            self.send_json({"error": err}, status=400)
+            return False
+        if self._body_length and self.command not in ("POST", "PATCH"):
+            # A body on a bodyless method: answer it, then don't reuse the connection.
+            self.close_connection = True
+        return True
 
     def log_message(self, fmt, *args):
         if len(args) > 1 and str(args[1]).startswith(("4", "5")):
             print("%s - %s" % (self.address_string(), fmt % args), flush=True)
+
+    def send_response(self, code, message=None):
+        # Only final responses count: interim 100 Continue must not stop us from
+        # sending the real response (or expiring a session) afterwards.
+        if code >= 200:
+            self._response_started = True
+        super().send_response(code, message)
 
     # ---------- security ----------
     def end_headers(self):
@@ -470,7 +535,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         self.send_header("Content-Security-Policy", CSP)
-        self._response_started = True
         super().end_headers()
 
     def get_cookie(self, name: str):
@@ -546,6 +610,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- helpers ----------
     def send_json(self, obj, status=200, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        if self._body_pending:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -559,6 +625,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def send_bytes(self, body: bytes, ctype: str, status=200, cache="no-cache"):
+        if self._body_pending:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -570,22 +638,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def read_body(self):
-        te = (self.headers.get("Transfer-Encoding") or "").strip()
-        if te:
-            self.close_connection = True
-            raise FramingError("Transfer-Encoding is not supported")
-        lengths = self.headers.get_all("Content-Length") or []
-        if len(set(lengths)) > 1:
-            self.close_connection = True
-            raise FramingError("ambiguous Content-Length")
-        try:
-            n = int(lengths[0]) if lengths else 0
-        except ValueError:
-            self.close_connection = True
-            raise FramingError("invalid Content-Length")
-        if n < 0 or n > MAX_JSON_BODY:
-            self.close_connection = True
-            raise FramingError("body too large")
+        n = self._body_length
+        self._body_pending = False
         return self.rfile.read(n) if n else b""
 
     def stream_upstream(self, r):
@@ -594,6 +648,8 @@ class Handler(BaseHTTPRequestHandler):
         length = r.headers.get("Content-Length")
         if length is not None:
             self.send_header("Content-Length", length)
+            if self.close_connection:
+                self.send_header("Connection", "close")
         else:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -717,6 +773,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_logout(self):
         if not self.origin_allowed():
             return self.send_json({"error": "cross-origin request rejected"}, status=403)
+        self.read_body()  # consume any JSON body so the connection stays in sync
         tok = self.get_cookie(COOKIE_NAME)
         if tok:
             drop_session(tok)
@@ -799,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 items, page = [], 1
                 while True:
+                    if page > MAX_TRASH_PAGES:
+                        raise ValueError("trash list too large")
                     req = urllib.request.Request(
                         f"{BASE}/api/trash/?page_size=1000&page={page}",
                         headers={"Authorization": f"Token {sess['token']}"},
@@ -814,6 +873,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "created": str(d.get("created") or "")[:10],
                                 "deleted_at": str(d.get("deleted_at") or "")[:10],
                             })
+                            if len(items) > MAX_TRASH_ITEMS:
+                                raise ValueError("trash list too large")
                     if not pm.get("next"):
                         break
                     page += 1

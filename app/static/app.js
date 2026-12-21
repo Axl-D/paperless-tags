@@ -43,8 +43,8 @@
 
   // Loads are coalesced (queued) instead of dropped; tag/trash mutations are serialized
   // in a FIFO chain and bump mutationEpoch so a stale in-flight bootstrap is discarded.
-  let loadPromise = null;
   let loadQueued = null;
+  let loadWaiters = [];
   let mutationChain = Promise.resolve();
   let pendingMutations = 0;
   let mutationEpoch = 0;
@@ -127,17 +127,20 @@
 
   // ---------- Data loading ----------
   function loadData(refresh = false, quiet = false, background = false) {
+    // Every caller gets a promise that resolves only after the WHOLE coalesced load
+    // chain (including queued follow-ups) has drained.
+    const done = new Promise((resolve) => loadWaiters.push(resolve));
     if (state.loading) {
       const q = loadQueued || { refresh: false, quiet: true, background: true };
       if (refresh) q.refresh = true;
       if (!quiet) q.quiet = false;
       if (!background) q.background = false;
       loadQueued = q;
-      return loadPromise;
+      return done;
     }
     state.loading = true;
     const epoch = mutationEpoch;
-    loadPromise = (async () => {
+    (async () => {
       try {
         const headers = {};
         if (!refresh && state.etag) headers["If-None-Match"] = state.etag;
@@ -191,10 +194,16 @@
         state.loading = false;
         const q = loadQueued;
         loadQueued = null;
-        if (q) loadData(q.refresh, q.quiet, q.background);
+        if (q) {
+          loadData(q.refresh, q.quiet, q.background);
+        } else {
+          const ws = loadWaiters;
+          loadWaiters = [];
+          ws.forEach((resolve) => resolve());
+        }
       }
     })();
-    return loadPromise;
+    return done;
   }
 
   function canAutoRefresh() {
@@ -702,10 +711,10 @@
     $("#confirmModal").classList.add("hidden");
   }
 
-  async function confirmTrash() {
+  function confirmTrash() {
     const ids = pendingTrashIds.slice();
     closeTrashModal();
-    if (!ids.length) return;
+    if (!ids.length) return Promise.resolve();
     mutationEpoch += 1;
     pendingMutations += 1;
     for (const id of ids) {
@@ -721,37 +730,44 @@
     }
     state.etag = null;
     renderAll();
-    try {
-      const res = await api("/api/documents/bulk_edit/", jsonReq("POST", { documents: ids, method: "delete", parameters: {} }));
-      const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
-      if (!st.ok) throw new Error(st.error || "Paperless task failed");
-      toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`, "", {
-        label: "Undo", fn: () => restoreTrash(ids),
-      });
-    } catch (e) {
-      toast("Trash failed: " + e.message + " — refreshing from Paperless", "error");
-    } finally {
-      pendingMutations -= 1;
-      mutationEpoch += 1;
-      state.etag = null;
-      if (pendingMutations === 0) loadData(true, true, true);
-    }
+    return enqueueMutation(async () => {
+      try {
+        const res = await api("/api/documents/bulk_edit/", jsonReq("POST", { documents: ids, method: "delete", parameters: {} }));
+        const st = res && res.task_id ? await waitForTask(res.task_id) : { ok: true };
+        if (!st.ok) throw new Error(st.error || "Paperless task failed");
+        toast(`Moved ${ids.length} document${ids.length > 1 ? "s" : ""} to Paperless trash`, "", {
+          label: "Undo", fn: () => restoreTrash(ids),
+        });
+      } catch (e) {
+        toast("Trash failed: " + e.message + " — refreshing from Paperless", "error");
+      } finally {
+        pendingMutations -= 1;
+        mutationEpoch += 1;
+        state.etag = null;
+        if (pendingMutations === 0) loadData(true, true, true);
+      }
+    });
   }
 
-  async function restoreTrash(ids) {
+  function restoreTrash(ids) {
     ids = ids.map(Number).filter((n) => Number.isInteger(n) && n > 0);
-    if (!ids.length) return;
+    if (!ids.length) return Promise.resolve();
     mutationEpoch += 1;
-    try {
-      await api("/api/trash/", jsonReq("POST", { action: "restore", documents: ids }));
-      toast(`Restored ${ids.length} document${ids.length > 1 ? "s" : ""} from trash`);
-      state.etag = null;
-      await loadData(true, true);
-      if (state.trashOpen) loadTrashPanel();
-    } catch (e) {
-      toast("Restore failed: " + e.message, "error");
-      if (state.trashOpen) loadTrashPanel();
-    }
+    pendingMutations += 1;
+    return enqueueMutation(async () => {
+      try {
+        await api("/api/trash/", jsonReq("POST", { action: "restore", documents: ids }));
+        toast(`Restored ${ids.length} document${ids.length > 1 ? "s" : ""} from trash`);
+      } catch (e) {
+        toast("Restore failed: " + e.message, "error");
+      } finally {
+        pendingMutations -= 1;
+        mutationEpoch += 1;
+        state.etag = null;
+        if (pendingMutations === 0) await loadData(true, true, true);
+        if (state.trashOpen) loadTrashPanel();
+      }
+    });
   }
 
   // ---------- Trash panel (view / restore) ----------
