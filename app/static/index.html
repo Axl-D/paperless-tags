@@ -212,6 +212,44 @@
   </div>
 </div>
 
+<div id="tagMenu" class="tag-menu hidden" role="menu">
+  <button class="tag-menu-item" data-tag-action="rename" role="menuitem">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+    Rename
+  </button>
+  <button class="tag-menu-item danger" data-tag-action="delete" role="menuitem">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+    Delete tag
+  </button>
+</div>
+
+<div id="tagRenameModal" class="modal-backdrop hidden" role="presentation">
+  <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="tagRenameTitle">
+    <h3 id="tagRenameTitle">Rename tag</h3>
+    <p class="modal-text">New name for this tag. It updates on every document using it.</p>
+    <input id="tagRenameInput" class="rename-input" autocomplete="off" spellcheck="false" aria-label="Tag name">
+    <div class="modal-actions">
+      <button id="tagRenameCancel" class="ghost-btn">Cancel</button>
+      <button id="tagRenameSave" class="primary-btn">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="tagDeleteModal" class="modal-backdrop hidden" role="presentation">
+  <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="tagDeleteTitle">
+    <div class="modal-icon">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 13.4 12.4 21.6a2 2 0 0 1-2.8 0L2 14V4a2 2 0 0 1 2-2h10l6.6 8.6a2 2 0 0 1 0 2.8Z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>
+    </div>
+    <h3 id="tagDeleteTitle">Delete tag?</h3>
+    <p id="tagDeleteText" class="modal-text"></p>
+    <p id="tagDeleteWarn" class="tag-delete-warn hidden"></p>
+    <div class="modal-actions">
+      <button id="tagDeleteCancel" class="ghost-btn">Cancel</button>
+      <button id="tagDeleteOk" class="danger-btn">Delete tag</button>
+    </div>
+  </div>
+</div>
+
 <div id="toasts" class="toasts"></div>
 <script src="/app.js"></script>
 </body>

@@ -240,6 +240,7 @@
         <span class="tag-name">${esc(t.name)}</span>
         <span class="tag-count">${tagCount(t.id)}</span>
         <button class="tag-excl" data-excl="${t.id}" title="Exclude documents with this tag">⊘</button>
+        <button class="tag-menu-btn" data-tag-menu="${t.id}" title="Tag actions" aria-label="Tag actions for ${esc(t.name)}">⋮</button>
       </div>`;
     }).join("");
   }
@@ -416,6 +417,120 @@
   }
 
   function cardPopCard() { return state.cardPopDocId != null ? state.docMap.get(state.cardPopDocId) : null; }
+
+  // ---------- Tag actions: menu, rename, delete ----------
+  let tagMenuId = null;
+  let renamingTagId = null;
+  let deletingTagId = null;
+
+  function openTagMenu(id, btn) {
+    if (tagMenuId === id && !$("#tagMenu").classList.contains("hidden")) { closeTagMenu(); return; }
+    closeTagMenu();
+    tagMenuId = id;
+    const menu = $("#tagMenu");
+    menu.classList.remove("hidden");
+    const r = btn.getBoundingClientRect();
+    const w = 158;
+    const left = Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8);
+    let top = r.bottom + 4;
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    requestAnimationFrame(() => {
+      const mh = menu.offsetHeight;
+      let t = r.bottom + 4;
+      if (t + mh > window.innerHeight - 8) t = r.top - mh - 4;
+      t = Math.min(Math.max(8, t), Math.max(8, window.innerHeight - mh - 8));
+      menu.style.top = t + "px";
+    });
+    btn.classList.add("open");
+  }
+
+  function closeTagMenu() {
+    tagMenuId = null;
+    $("#tagMenu").classList.add("hidden");
+    document.querySelectorAll(".tag-menu-btn.open").forEach((b) => b.classList.remove("open"));
+  }
+
+  function openTagRename(id) {
+    const t = tagObj(id);
+    if (!t) return;
+    renamingTagId = id;
+    const input = $("#tagRenameInput");
+    input.value = t.name;
+    $("#tagRenameModal").classList.remove("hidden");
+    setTimeout(() => { input.focus(); input.select(); }, 30);
+  }
+
+  function closeTagRename() {
+    renamingTagId = null;
+    $("#tagRenameModal").classList.add("hidden");
+  }
+
+  async function saveTagRename() {
+    const t = renamingTagId != null ? tagObj(renamingTagId) : null;
+    if (!t) { closeTagRename(); return; }
+    const val = $("#tagRenameInput").value.trim().replace(/\s+/g, " ");
+    if (!val) { toast("Tag name cannot be empty", "error"); return; }
+    if (val === t.name) { closeTagRename(); return; }
+    if (state.tags.some((x) => x.id !== t.id && x.name.toLowerCase() === val.toLowerCase())) {
+      toast("A tag with that name already exists", "error");
+      return;
+    }
+    try {
+      await api(`/api/tags/${t.id}/`, jsonReq("PATCH", { name: val }));
+      t.name = val;
+      closeTagRename();
+      toast(`Renamed tag to “${val}”`);
+      renderAll();
+    } catch (e) {
+      toast("Rename failed: " + e.message, "error");
+    }
+  }
+
+  function openTagDelete(id) {
+    const t = tagObj(id);
+    if (!t) return;
+    deletingTagId = id;
+    const n = tagCount(id);
+    $("#tagDeleteText").innerHTML = `Delete the tag “<b>${esc(t.name)}</b>”?`;
+    const warn = $("#tagDeleteWarn");
+    if (n > 0) {
+      warn.classList.remove("neutral");
+      warn.innerHTML = `<b>In use:</b> this tag is on <b>${n}</b> document${n > 1 ? "s" : ""}. Deleting it removes it from ${n > 1 ? "those documents" : "that document"}. This cannot be undone.`;
+    } else {
+      warn.classList.add("neutral");
+      warn.innerHTML = "This tag is not used on any document.";
+    }
+    warn.classList.remove("hidden");
+    $("#tagDeleteModal").classList.remove("hidden");
+    setTimeout(() => $("#tagDeleteOk").focus(), 30);
+  }
+
+  function closeTagDelete() {
+    deletingTagId = null;
+    $("#tagDeleteModal").classList.add("hidden");
+  }
+
+  async function confirmTagDelete() {
+    const id = deletingTagId;
+    closeTagDelete();
+    const t = id != null ? tagObj(id) : null;
+    if (!t) return;
+    try {
+      await api(`/api/tags/${id}/`, { method: "DELETE" });
+      state.tags = state.tags.filter((x) => x.id !== id);
+      state.tagsMap.delete(id);
+      for (const d of state.docs) {
+        if ((d.tags || []).includes(id)) d.tags = d.tags.filter((x) => x !== id);
+      }
+      state.includeTags.delete(id);
+      state.excludeTags.delete(id);
+      toast(`Deleted tag “${t.name}”`);
+      renderAll();
+    } catch (e) {
+      toast("Delete tag failed: " + e.message, "error");
+    }
+  }
 
   // ---------- Move to trash (with typed confirmation modal) ----------
   let pendingTrashIds = [];
@@ -859,6 +974,12 @@
     // sidebar tag list interactions (click, exclude, drag/drop)
     const tagList = $("#tagList");
     tagList.addEventListener("click", (e) => {
+      const menuBtn = e.target.closest("[data-tag-menu]");
+      if (menuBtn) {
+        e.stopPropagation();
+        openTagMenu(Number(menuBtn.dataset.tagMenu), menuBtn);
+        return;
+      }
       const exclBtn = e.target.closest("[data-excl]");
       if (exclBtn) {
         e.stopPropagation();
@@ -1083,6 +1204,34 @@
       }
     }, true);
 
+    // tag actions menu + rename/delete modals
+    tagList.addEventListener("scroll", closeTagMenu, { passive: true });
+    window.addEventListener("resize", closeTagMenu);
+    $("#tagMenu").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-tag-action]");
+      if (!item || tagMenuId == null) return;
+      const id = tagMenuId;
+      const action = item.dataset.tagAction;
+      closeTagMenu();
+      if (action === "rename") openTagRename(id);
+      else if (action === "delete") openTagDelete(id);
+    });
+    document.addEventListener("click", (e) => {
+      if (tagMenuId == null) return;
+      if (e.target.closest("#tagMenu") || e.target.closest(".tag-menu-btn")) return;
+      closeTagMenu();
+    });
+    $("#tagRenameCancel").addEventListener("click", closeTagRename);
+    $("#tagRenameSave").addEventListener("click", saveTagRename);
+    $("#tagRenameModal").addEventListener("mousedown", (e) => { if (e.target === $("#tagRenameModal")) closeTagRename(); });
+    $("#tagRenameInput").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); closeTagRename(); return; }
+      if (e.key === "Enter") { e.preventDefault(); saveTagRename(); }
+    });
+    $("#tagDeleteCancel").addEventListener("click", closeTagDelete);
+    $("#tagDeleteOk").addEventListener("click", confirmTagDelete);
+    $("#tagDeleteModal").addEventListener("mousedown", (e) => { if (e.target === $("#tagDeleteModal")) closeTagDelete(); });
+
     // bulk bar
     $("#bulkClearBtn").addEventListener("click", () => { state.selected.clear(); renderGrid(); renderBulkBar(); });
     $("#bulkDeleteBtn").addEventListener("click", () => openTrashModal([...state.selected]));
@@ -1212,7 +1361,10 @@
       const tag = (e.target && e.target.tagName) || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
       if (e.key === "Escape") {
+        if (!$("#tagRenameModal").classList.contains("hidden")) { closeTagRename(); return; }
+        if (!$("#tagDeleteModal").classList.contains("hidden")) { closeTagDelete(); return; }
         if (!$("#confirmModal").classList.contains("hidden")) { closeTrashModal(); return; }
+        if (tagMenuId != null) { closeTagMenu(); return; }
         if (state.cardPopDocId != null && !state.triageOn) { closeCardPop(); return; }
         if (state.triageOn) { if (typing && e.target.id === "triageTagFilter" && ttf.value) { ttf.value = ""; state.triageFilter = ""; renderTriageTags(); return; } closeTriage(); return; }
         if (!typing && state.drawerOpen) { closeDoc(); return; }
